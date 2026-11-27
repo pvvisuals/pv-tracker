@@ -1825,6 +1825,11 @@ textarea{resize:vertical;min-height:76px;}
 <div class="modal-overlay" id="setDeadlineModalOverlay">
 <div class="modal">
 <h3>SET DEADLINE · تحديد ميعاد التسليم</h3>
+<label class="all-months-toggle" style="margin-bottom:10px">
+<input type="checkbox" id="setDeadlineNoneNeeded" onchange="onSetDeadlineNoneNeededToggle()"/>
+<span>التاسك ده مش محتاج ميعاد · No deadline needed</span>
+</label>
+<div id="setDeadlineFields">
 <div class="fg">
 <div class="fl">Date <span class="fla">التاريخ</span></div>
 <input type="date" id="setDeadlineDateInput" onchange="checkSetDeadlineConflict()"/>
@@ -1832,6 +1837,7 @@ textarea{resize:vertical;min-height:76px;}
 <div class="fg">
 <div class="fl">Hour <span class="fla">الساعة</span></div>
 <select id="setDeadlineHourInput"></select>
+</div>
 </div>
 <div id="setDeadlineWarning"></div>
 <div class="modal-actions">
@@ -1878,6 +1884,15 @@ textarea{resize:vertical;min-height:76px;}
 <div id="dayHistoryContent" style="max-height:60vh;overflow-y:auto"></div>
 <div class="modal-actions">
 <button class="btn-mc" onclick="closeDayHistoryModal()">Close · إغلاق</button>
+</div>
+</div>
+</div>
+<div class="modal-overlay" id="empManageModalOverlay">
+<div class="modal" style="max-width:560px">
+<h3>MANAGE · إدارة <span id="empManageNameLabel" style="font-size:14px;color:var(--muted)"></span></h3>
+<div id="empManageContent" style="max-height:60vh;overflow-y:auto"></div>
+<div class="modal-actions">
+<button class="btn-mc" onclick="closeEmpManageModal()">Close · إغلاق</button>
 </div>
 </div>
 </div>
@@ -2741,7 +2756,7 @@ async function loadMyDeadlineRequests() {
     var wrapHtml = "<div class='log-wrap'><div class='log-header'><span>MY DEADLINE REQUESTS · طلبات تأجيل الميعاد</span></div><div id='myDeadlineReqInner'></div></div>";
     el.innerHTML = wrapHtml;
     renderMyRequestGroup("myDeadlineReqInner", reqs, function(r) {
-      var srcLabel = r.source === "long_pause" ? "وقوف طويل" : "طلب يدوي";
+      var srcLabel = r.source === "long_pause" ? "وقوف طويل" : (r.source === "resume_finished" ? "استكمال تاسك منتهي" : "طلب يدوي");
       return "<div class='log-entry'><div class='log-type'>" + srcLabel + "</div><div class='log-time'>" + r.requested_at.slice(0,16) + "</div><div class='log-note'>" + (r.task_name||"") + (r.reason ? " — " + r.reason : "") + (r.new_deadline_at ? "<br/>الميعاد الجديد: " + r.new_deadline_at : "") + "</div></div>";
     });
   } catch(e) { /* non-fatal */ }
@@ -3920,11 +3935,13 @@ function filterSetDeadlineCards(val) {
 function renderSetDeadlineTasksList(tasks) {
   var el = document.getElementById("setDeadlineTasksList");
   var withDeadline = tasks.filter(function(t){ return !!t.deadline_at; });
-  var withoutDeadline = tasks.filter(function(t){ return !t.deadline_at; });
+  var exempt = tasks.filter(function(t){ return !t.deadline_at && !!t.no_deadline_needed; });
+  var withoutDeadline = tasks.filter(function(t){ return !t.deadline_at && !t.no_deadline_needed; });
   var counterHtml = "<div class='info-grid' style='margin-bottom:14px'>";
   counterHtml += filterCard("Total Tasks <span class='fla'>الإجمالي</span>", tasks.length, "filterSetDeadlineCards('all')", setDeadlineCardFilter === "all");
   counterHtml += filterCard("Deadline Set <span class='fla'>اتحدد ليها ميعاد</span>", "<span style='color:var(--ok)'>" + withDeadline.length + "</span>", "filterSetDeadlineCards('set')", setDeadlineCardFilter === "set");
   counterHtml += filterCard("No Deadline Yet <span class='fla'>لسه من غير ميعاد</span>", "<span style='color:var(--warn)'>" + withoutDeadline.length + "</span>", "filterSetDeadlineCards('unset')", setDeadlineCardFilter === "unset");
+  counterHtml += filterCard("No Deadline Needed <span class='fla'>مش محتاج ميعاد</span>", "<span style='color:var(--muted)'>" + exempt.length + "</span>", "filterSetDeadlineCards('exempt')", setDeadlineCardFilter === "exempt");
   counterHtml += "</div>";
 
   if (!tasks.length) { el.innerHTML = counterHtml + "<div class='empty-log'>مفيش تاسكات في الفترة دي</div>"; return; }
@@ -3932,13 +3949,14 @@ function renderSetDeadlineTasksList(tasks) {
   var rowHtml = function(t) {
     var hasDeadline = t.deadline_at;
     var statusColor = hasDeadline ? (t.delivery && t.delivery.status === "on_time" ? "var(--ok)" : (t.delivery && (t.delivery.status === "late" || t.delivery.status === "overdue") ? "var(--danger)" : "var(--warn)")) : "var(--muted)";
+    var statusLabel = hasDeadline ? (t.delivery.deadline_display || "") : (t.no_deadline_needed ? "مش محتاج ميعاد" : "مفيش ميعاد");
     var html = "<div class='proj-row'>";
     html += "<div class='proj-row-top'>";
     html += "<div class='proj-id'>#" + t.emp_code + " " + t.employee_name + " — " + t.project + "</div>";
-    html += "<div class='proj-badges'><span class='proj-badge' style='color:" + statusColor + ";border-color:" + statusColor + "'>" + (hasDeadline ? (t.delivery.deadline_display || "") : "مفيش ميعاد") + "</span></div>";
+    html += "<div class='proj-badges'><span class='proj-badge' style='color:" + statusColor + ";border-color:" + statusColor + "'>" + statusLabel + "</span></div>";
     html += "</div>";
     html += "<div class='fl-hint' style='margin-top:6px'>" + t.name + (t.description ? " — " + t.description : "") + " — بدأ: " + t.start_time + " (" + t.date + ")</div>";
-    html += "<button class='btn-end-task' style='margin-top:8px' onclick='openSetDeadlineModal(" + t.id + ", " + JSON.stringify(t.deadline_at || null) + ", " + t.employee_id + ")'>" + (hasDeadline ? "EDIT DEADLINE · تعديل الميعاد" : "SET DEADLINE · تحديد ميعاد") + "</button>";
+    html += "<button class='btn-end-task' style='margin-top:8px' onclick='openSetDeadlineModal(" + t.id + ", " + JSON.stringify(t.deadline_at || null) + ", " + t.employee_id + ", " + (t.no_deadline_needed ? "true" : "false") + ")'>" + (hasDeadline ? "EDIT DEADLINE · تعديل الميعاد" : "SET DEADLINE · تحديد ميعاد") + "</button>";
     html += "</div>";
     return html;
   };
@@ -3946,12 +3964,17 @@ function renderSetDeadlineTasksList(tasks) {
   var html = "";
   if (setDeadlineCardFilter === "all" || setDeadlineCardFilter === "unset") {
     html += "<div class='log-wrap'><div class='log-header' style='color:var(--warn);border-color:var(--warn)'><span>NO DEADLINE YET · لسه من غير ميعاد</span></div>";
-    html += withoutDeadline.length ? withoutDeadline.map(rowHtml).join("") : "<div class='empty-log'>كل التاسكات ليها ميعاد</div>";
+    html += withoutDeadline.length ? withoutDeadline.map(rowHtml).join("") : "<div class='empty-log'>مفيش تاسكات لسه من غير ميعاد</div>";
     html += "</div>";
   }
   if (setDeadlineCardFilter === "all" || setDeadlineCardFilter === "set") {
     html += "<div class='log-wrap' style='margin-top:14px'><div class='log-header' style='color:var(--ok);border-color:var(--ok)'><span>DEADLINE SET · اتحدد ليها ميعاد</span></div>";
     html += withDeadline.length ? withDeadline.map(rowHtml).join("") : "<div class='empty-log'>مفيش تاسكات ليها ميعاد لسه</div>";
+    html += "</div>";
+  }
+  if (setDeadlineCardFilter === "all" || setDeadlineCardFilter === "exempt") {
+    html += "<div class='log-wrap' style='margin-top:14px'><div class='log-header' style='color:var(--muted);border-color:var(--muted)'><span>NO DEADLINE NEEDED · مش محتاج ميعاد</span></div>";
+    html += exempt.length ? exempt.map(rowHtml).join("") : "<div class='empty-log'>مفيش تاسكات متعلّمة كده</div>";
     html += "</div>";
   }
   el.innerHTML = counterHtml + html;
@@ -3969,14 +3992,22 @@ function populateHourSelect(id) {
   sel.innerHTML = html;
 }
 
+function onSetDeadlineNoneNeededToggle() {
+  var checked = document.getElementById("setDeadlineNoneNeeded").checked;
+  document.getElementById("setDeadlineFields").style.display = checked ? "none" : "block";
+  if (checked) document.getElementById("setDeadlineWarning").innerHTML = "";
+}
+
 var currentSetDeadlineEmployeeId = null;
-function openSetDeadlineModal(taskId, currentDeadlineAt, employeeId) {
+function openSetDeadlineModal(taskId, currentDeadlineAt, employeeId, noDeadlineNeeded) {
   currentSetDeadlineTaskId = taskId;
   currentSetDeadlineEmployeeId = employeeId;
   populateHourSelect("setDeadlineHourInput");
   document.getElementById("setDeadlineDateInput").value = currentDeadlineAt ? currentDeadlineAt.slice(0,10) : "";
   document.getElementById("setDeadlineHourInput").value = currentDeadlineAt ? String(parseInt(currentDeadlineAt.slice(11,13),10)) : "";
   document.getElementById("setDeadlineWarning").innerHTML = "";
+  document.getElementById("setDeadlineNoneNeeded").checked = !!noDeadlineNeeded;
+  onSetDeadlineNoneNeededToggle();
   document.getElementById("setDeadlineModalOverlay").classList.add("active");
 }
 function closeSetDeadlineModal() {
@@ -4010,13 +4041,20 @@ async function checkSetDeadlineConflict() {
 }
 
 async function submitSetDeadline() {
-  var date = document.getElementById("setDeadlineDateInput").value;
-  var hour = document.getElementById("setDeadlineHourInput").value;
-  if (!date || hour === "") { showToast("!", "اختار التاريخ والساعة"); return; }
+  var noneNeeded = document.getElementById("setDeadlineNoneNeeded").checked;
+  var payload;
+  if (noneNeeded) {
+    payload = { no_deadline_needed: true };
+  } else {
+    var date = document.getElementById("setDeadlineDateInput").value;
+    var hour = document.getElementById("setDeadlineHourInput").value;
+    if (!date || hour === "") { showToast("!", "اختار التاريخ والساعة"); return; }
+    payload = { deadline_date: date, deadline_hour: Number(hour) };
+  }
   showLoading(true);
   try {
-    await apiRequest("/api/admin/tasks/" + currentSetDeadlineTaskId + "/deadline", "PATCH", { deadline_date: date, deadline_hour: Number(hour) });
-    showToast("v", "تم تحديد الميعاد");
+    await apiRequest("/api/admin/tasks/" + currentSetDeadlineTaskId + "/deadline", "PATCH", payload);
+    showToast("v", noneNeeded ? "تم تعليم التاسك كـ مش محتاج ميعاد" : "تم تحديد الميعاد");
     closeSetDeadlineModal();
     await refreshAllDeadlineViews();
   } catch(e) { showToast("!", e.message); }
@@ -4068,7 +4106,7 @@ function renderDeadlineRequestsOverview(pending, approved, rejected) {
   html += "</div>";
 
   var rowHtml = function(r, showActions) {
-    var srcLabel = r.source === "long_pause" ? "وقوف طويل" : "طلب يدوي";
+    var srcLabel = r.source === "long_pause" ? "وقوف طويل" : (r.source === "resume_finished" ? "استكمال تاسك منتهي" : "طلب يدوي");
     var decidedNote = r.decided_by_name ? ("<br/><span style='opacity:.7'>قرره " + r.decided_by_name + " في " + (r.decided_at||"").slice(0,16) + "</span>") : "";
     var newDeadlineNote = r.new_deadline_at ? ("<br/>الميعاد الجديد: " + r.new_deadline_at) : "";
     var body = "#" + r.emp_code + " " + r.employee_name + " — " + (r.task_name||"") + " (" + srcLabel + ")" + (r.reason ? " — " + r.reason : "") + newDeadlineNote + decidedNote;
@@ -4177,6 +4215,7 @@ async function fetchDeliveryStatusReport() {
 
 function deliveryStatusMeta(d) {
   if (!d || d.status === "no_deadline") return { label: "NO DEADLINE · مفيش ميعاد", color: "var(--muted)" };
+  if (d.status === "no_deadline_needed") return { label: "NO DEADLINE NEEDED · مش محتاج ميعاد", color: "var(--muted)" };
   if (d.status === "on_time") return { label: "ON TIME · سلّم قبل الميعاد بـ " + ltrSpan(formatCountdown(Math.abs(d.delta_seconds || 0))), color: "var(--ok)" };
   if (d.status === "on_time_buffer") return { label: "DELIVERED · حوالين الميعاد", color: "var(--warn)" };
   if (d.status === "late") return { label: "LATE · متأخر " + ltrSpan(formatCountdown(d.delay_seconds || 0)), color: "var(--danger)" };
@@ -4198,11 +4237,11 @@ function toggleDeliveryStatusView() {
 function renderDeliveryStatusReport(tasks) {
   var el = document.getElementById("deliveryStatusResult");
 
-  var onTime = 0, late = 0, inProgress = 0, overdue = 0, noDeadline = 0;
+  var onTime = 0, late = 0, inProgress = 0, overdue = 0, noDeadline = 0, noDeadlineNeeded = 0;
   for (var i = 0; i < tasks.length; i++) {
     var st0 = (tasks[i].delivery && tasks[i].delivery.status) || "no_deadline";
     if (st0 === "on_time" || st0 === "on_time_buffer") onTime++; else if (st0 === "late") late++; else if (st0 === "in_progress") inProgress++;
-    else if (st0 === "overdue") overdue++; else noDeadline++;
+    else if (st0 === "overdue") overdue++; else if (st0 === "no_deadline_needed") noDeadlineNeeded++; else noDeadline++;
   }
 
   var html = "<div class='info-grid'>";
@@ -4211,6 +4250,7 @@ function renderDeliveryStatusReport(tasks) {
   html += filterCard("Late / Overdue <span class='fla'>متأخر</span>", "<span style='color:var(--danger)'>" + (late+overdue) + "</span>", "filterDeliveryStatusCards('late')", deliveryStatusCardFilter === "late");
   html += filterCard("In Progress <span class='fla'>شغال</span>", "<span style='color:var(--warn)'>" + inProgress + "</span>", "filterDeliveryStatusCards('in_progress')", deliveryStatusCardFilter === "in_progress");
   html += filterCard("No Deadline <span class='fla'>مفيش ميعاد</span>", "<span style='color:var(--muted)'>" + noDeadline + "</span>", "filterDeliveryStatusCards('no_deadline')", deliveryStatusCardFilter === "no_deadline");
+  html += filterCard("No Deadline Needed <span class='fla'>مش محتاج ميعاد</span>", "<span style='color:var(--muted)'>" + noDeadlineNeeded + "</span>", "filterDeliveryStatusCards('no_deadline_needed')", deliveryStatusCardFilter === "no_deadline_needed");
   html += "</div>";
 
   var filtered = tasks.filter(function(t) {
@@ -4269,7 +4309,7 @@ function renderDeliveryStatusReport(tasks) {
       html += "<div class='proj-row' style='display:flex;justify-content:space-between;align-items:flex-start;gap:16px;flex-wrap:wrap'>";
       html += "<div style='flex:1;min-width:200px'>";
       html += "<div class='proj-id'>" + tk.project + "</div>";
-      html += "<div class='fl-hint' style='margin-top:6px'>" + tk.name + (tk.description ? " — " + tk.description : "") + "</div>";
+      html += "<div class='fl-hint' style='margin-top:6px'>" + tk.name + reopenBadgeHtml(tk) + (tk.description ? " — " + tk.description : "") + "</div>";
       html += "</div>";
       html += "<div style='text-align:left;flex-shrink:0'>";
       html += "<span class='proj-badge' style='color:" + meta.color + ";border-color:" + meta.color + "'>" + meta.label + "</span>";
@@ -4312,6 +4352,9 @@ function dailyTaskDeadlineLine(t) {
   var startedNote = "بدأ: " + t.start_time;
   if (!d || d.status === "no_deadline") {
     return "<div class='fl-hint' style='margin-top:6px'>" + startedNote + " — مفيش ميعاد تسليم محدد</div>";
+  }
+  if (d.status === "no_deadline_needed") {
+    return "<div class='fl-hint' style='margin-top:6px;color:var(--muted)'>" + startedNote + " — مش محتاج ميعاد تسليم</div>";
   }
   var deadlineNote = "الميعاد المحدد: " + ltrSpan(d.deadline_display || "");
   var color, deliveredNote = "";
@@ -4362,7 +4405,7 @@ function renderDailyTasks(tasks) {
       html += "<div class='proj-badges'><span class='proj-badge' style='color:" + statusColor + ";border-color:" + statusColor + "'>" + statusLabel + "</span><span class='proj-badge'>" + projCodeName + "</span>" + (projType ? "<span class='proj-badge'>" + projType + "</span>" : "") + "</div>";
       html += "</div>";
       html += dailyTaskDeadlineLine(t);
-      html += "<div style='margin-top:8px;font-size:16px;color:#fff;font-weight:600'>" + t.name + (t.description ? " <span style='color:var(--muted);font-weight:400'>— " + t.description + "</span>" : "") + "</div>";
+      html += "<div style='margin-top:8px;font-size:16px;color:#fff;font-weight:600'>" + t.name + reopenBadgeHtml(t) + (t.description ? " <span style='color:var(--muted);font-weight:400'>— " + t.description + "</span>" : "") + "</div>";
       html += "<div style='margin-top:4px;font-size:14px;color:" + statusColor + ";font-weight:700'>Duration so far: " + formatDuration(totalSoFarSeconds(t)) + "</div>";
       if (t.segments && t.segments.length) {
         html += "<div class='task-seg-list' style='margin-top:8px'>" + taskSegmentsTimeline(t) + "</div>";
@@ -4374,6 +4417,20 @@ function renderDailyTasks(tasks) {
     html += "</div></div>";
   }
   el.innerHTML = html;
+}
+
+// Today's completed breaks, formatted as one clear line under the
+// employee's name — e.g. "☕ 10:15–10:40 (00:25:00) · 13:00–13:10 (00:10:00)".
+// Uses the same color scheme as the rest of Team Overview (muted/yellow).
+function empBreaksTodayLine(s) {
+  var list = s.breaks_today || [];
+  if (!list.length) return "";
+  var parts = [];
+  for (var i = 0; i < list.length; i++) {
+    var b = list[i];
+    parts.push(ltrSpan(b.start_time + "–" + b.end_time + " (" + formatDuration(b.duration || 0) + ")"));
+  }
+  return "<div class='emp-status-breaks' style='color:var(--warn);font-size:13px;margin-top:2px'>☕ " + parts.join(" · ") + "</div>";
 }
 
 function renderEmpStatus() {
@@ -4396,13 +4453,139 @@ function renderEmpStatus() {
       label = "انصرف الساعة " + s.sign_out_time + " · Signed out";
       timerHtml = "<span class='emp-status-timer'>" + formatDuration(s.worked_seconds || 0) + "</span>";
     }
-    html += "<div class='emp-status-row'>" +
+    html += "<div class='emp-status-row' style='flex-wrap:wrap'>" +
       "<span class='emp-status-dot " + dotClass + "'></span>" +
       "<span class='emp-status-name'>#" + s.emp_code + " " + s.name + (isTodayBirthday(s.id) ? " 🎂" : "") + "</span>" +
       "<span class='emp-status-detail " + textClass + "'>" + label + "</span>" +
-      timerHtml + "</div>";
+      timerHtml +
+      "<button class='btn-end-task' style='margin-right:8px;padding:4px 10px;font-size:12px' onclick='openEmpManageModal(" + s.id + ", " + JSON.stringify(s.emp_code + " " + s.name) + ")'>⚙ MANAGE · إدارة</button>" +
+      "<div style='flex-basis:100%'>" + empBreaksTodayLine(s) + "</div>" +
+      "</div>";
   }
   el.innerHTML = html;
+}
+
+// ================= Team Overview → Manage one employee =================
+// Lets the admin sign an employee in/out, end/pause their running task, or
+// jump into the full Day Edit — all PIN-protected, all logged, and all
+// using the exact same underlying actions the employee's own buttons use,
+// so attendance/task data and every calculation stay 100% consistent.
+var empManageCurrentId = null;
+
+function openEmpManageModal(empId, empLabel) {
+  empManageCurrentId = empId;
+  document.getElementById("empManageNameLabel").textContent = empLabel || "";
+  document.getElementById("empManageModalOverlay").classList.add("active");
+  loadEmpManageDetail();
+}
+function closeEmpManageModal() {
+  document.getElementById("empManageModalOverlay").classList.remove("active");
+  empManageCurrentId = null;
+}
+async function loadEmpManageDetail() {
+  var el = document.getElementById("empManageContent");
+  el.innerHTML = "<div class='empty-log'>...جاري التحميل</div>";
+  try {
+    var res = await apiRequest("/api/admin/employees/" + empManageCurrentId + "/open-tasks", "GET");
+    renderEmpManageModal(res.tasks || []);
+  } catch(e) { el.innerHTML = "<div class='empty-log'>" + e.message + "</div>"; }
+}
+function renderEmpManageModal(openTasks) {
+  var el = document.getElementById("empManageContent");
+  var s = empStatuses.find(function(x) { return String(x.id) === String(empManageCurrentId); }) || {};
+  var html = "";
+
+  html += "<div class='log-wrap'><div class='log-header'><span>CURRENT STATUS · الحالة الحالية</span></div><div style='padding:10px'>";
+  if (s.status === "signed_in") html += "<div style='color:var(--ok)'>حاضر من " + ltrSpan(s.sign_in_time) + "</div>";
+  else if (s.status === "break") html += "<div style='color:var(--warn)'>في استراحة من " + ltrSpan(s.break_start_time) + "</div>";
+  else if (s.status === "signed_out") html += "<div style='color:var(--danger)'>انصرف الساعة " + ltrSpan(s.sign_out_time) + "</div>";
+  else html += "<div style='color:var(--muted)'>لسه مسجلش حضور</div>";
+  html += "<div style='margin-top:10px;display:flex;gap:8px;flex-wrap:wrap'>";
+  if (s.status === "not_signed_in" || s.status === "signed_out") {
+    html += "<button class='btn-end-task' onclick='empManageForceSignIn()'>SIGN IN · تسجيل حضور</button>";
+  }
+  if (s.status === "signed_in") {
+    html += "<button class='btn-end-task' onclick='empManageForceSignOut()'>SIGN OUT · تسجيل انصراف</button>";
+  }
+  if (s.status === "break") {
+    html += "<div class='fl-hint'>في استراحة دلوقتي — الموظف لازم يقفلها هو، أو استخدم Day Edit تحت</div>";
+  }
+  html += "<button class='btn-end-task' onclick='empManageOpenDayEdit()'>📋 DAY EDIT · تعديل اليوم</button>";
+  html += "</div></div></div>";
+
+  html += "<div class='log-wrap' style='margin-top:14px'><div class='log-header'><span>OPEN TASKS · التاسكات الشغالة</span></div>";
+  if (!openTasks.length) {
+    html += "<div class='empty-log'>مفيش تاسكات شغالة دلوقتي</div>";
+  } else {
+    for (var i = 0; i < openTasks.length; i++) {
+      var t = openTasks[i];
+      var isPaused = !!t.paused;
+      html += "<div class='proj-row'>";
+      html += "<div class='proj-id'>" + t.project + "</div>";
+      html += "<div class='fl-hint' style='margin-top:4px'>" + t.name + (t.description ? " — " + t.description : "") + "</div>";
+      html += "<div class='fl-hint' style='margin-top:4px;color:" + (isPaused ? "var(--warn)" : "var(--ok)") + "'>" + (isPaused ? "متوقفة مؤقتًا" : "شغالة") + " — Duration so far: " + formatDuration(totalSoFarSeconds(t)) + "</div>";
+      html += "<div style='margin-top:8px;display:flex;gap:8px;flex-wrap:wrap'>";
+      html += "<button class='btn-end-task' onclick='empManageForceTaskEnd(" + t.id + ")'>END TASK · إنهاء</button>";
+      if (!isPaused) {
+        html += "<button class='btn-end-task' onclick='empManageForceTaskPause(" + t.id + ")'>TEMP PAUSE · وقوف مؤقت</button>";
+        html += "<button class='btn-end-task' onclick='empManageForceTaskLongPause(" + t.id + ")'>LONG PAUSE · وقوف طويل</button>";
+      }
+      html += "</div></div>";
+    }
+  }
+  html += "</div>";
+  el.innerHTML = html;
+}
+
+function empManageOpenDayEdit() {
+  var id = empManageCurrentId;
+  closeEmpManageModal();
+  openDayEditModal(id, cairoISODate());
+}
+
+async function empManageAfterAction(successMsg) {
+  showToast("v", successMsg);
+  await refreshEmpStatusOnly();
+  await loadEmpManageDetail();
+}
+
+function empManageForceSignIn() {
+  var id = empManageCurrentId;
+  openPinModal("SIGN IN · تسجيل حضور", "ادخل كود الأمان للتأكيد:", function(pin) {
+    executeEmpManageAction("/api/admin/employees/" + id + "/force-signin", pin, "تم تسجيل الحضور");
+  });
+}
+function empManageForceSignOut() {
+  var id = empManageCurrentId;
+  openPinModal("SIGN OUT · تسجيل انصراف", "ادخل كود الأمان للتأكيد:", function(pin) {
+    executeEmpManageAction("/api/admin/employees/" + id + "/force-signout", pin, "تم تسجيل الانصراف");
+  });
+}
+function empManageForceTaskEnd(taskId) {
+  var id = empManageCurrentId;
+  openPinModal("END TASK · إنهاء المهمة", "ادخل كود الأمان للتأكيد:", function(pin) {
+    executeEmpManageAction("/api/admin/employees/" + id + "/tasks/" + taskId + "/force-end", pin, "تم إنهاء التاسك");
+  });
+}
+function empManageForceTaskPause(taskId) {
+  var id = empManageCurrentId;
+  openPinModal("TEMP PAUSE · وقوف مؤقت", "ادخل كود الأمان للتأكيد:", function(pin) {
+    executeEmpManageAction("/api/admin/employees/" + id + "/tasks/" + taskId + "/force-pause", pin, "تم وقف التاسك مؤقتًا");
+  });
+}
+function empManageForceTaskLongPause(taskId) {
+  var id = empManageCurrentId;
+  openPinModal("LONG PAUSE · وقوف طويل", "هيتبعت طلب تمديد ميعاد تلقائي للتاسك ده. ادخل كود الأمان للتأكيد:", function(pin) {
+    executeEmpManageAction("/api/admin/employees/" + id + "/tasks/" + taskId + "/force-long-pause", pin, "تم وقف التاسك (وقوف طويل)");
+  });
+}
+async function executeEmpManageAction(path, pin, successMsg) {
+  showLoading(true);
+  try {
+    await apiRequest(path, "POST", { pin: pin });
+    await empManageAfterAction(successMsg);
+  } catch(e) { showToast("!", e.message); }
+  showLoading(false);
 }
 
 function isTodayBirthday(empId) {
@@ -7356,6 +7539,15 @@ function pausedAccumulatedSeconds(task) {
   return total;
 }
 
+// Small shared label for a task that was finished then reopened via the
+// admin-approved "resume finished task" flow — used in the employee's own
+// accordion AND in the admin's task reports, so it reads the same wherever
+// it shows up.
+function reopenBadgeHtml(t) {
+  if (!t.reopen_count) return "";
+  return " <span style='font-size:12px;color:var(--warn);font-weight:400'>🔁 استكمال تاسك منتهي" + (t.reopen_count > 1 ? " (×" + t.reopen_count + ")" : "") + "</span>";
+}
+
 function taskSegmentsTimeline(task) {
   var segs = task.segments || [];
   if (!segs.length) {
@@ -7399,6 +7591,9 @@ function taskDeadlineBoxHtml(t) {
   if (!d || d.status === "no_deadline") {
     return "<div class='task-deadline-empty'>مفيش ميعاد تسليم لسه</div>";
   }
+  if (d.status === "no_deadline_needed") {
+    return "<div class='task-deadline-empty'>مش محتاج ميعاد تسليم · No deadline needed</div>";
+  }
   var color, statusLabel, countdownText, liveTicking = false;
   if (d.status === "on_time") {
     color = "var(--ok)"; statusLabel = "DELIVERED ON TIME · في الميعاد"; countdownText = "✓";
@@ -7439,7 +7634,7 @@ function taskCardHtml(t, index) {
   html += "<div class='task-num'>" + String(index+1).padStart(2,"0") + "</div>";
   html += "<div class='task-info'>";
   html += "<div class='task-project'>" + t.project + "</div>";
-  html += "<div class='task-name'>" + t.name + "</div>";
+  html += "<div class='task-name'>" + t.name + reopenBadgeHtml(t) + "</div>";
   if (t.description) html += "<div class='task-desc'>" + t.description + "</div>";
   html += "<div class='task-meta task-seg-list'>" + taskSegmentsTimeline(t) + "</div>";
   if (t.duration) html += "<div class='task-dur'>Duration: " + formatDuration(t.duration) + "</div>";
@@ -7457,6 +7652,7 @@ function taskCardHtml(t, index) {
     html += "<button class='btn-end-task' style='margin-top:6px' onclick='requestDeadlineChangeAction(" + t.id + ")'>REQUEST DEADLINE · طلب تأجيل</button>";
   } else {
     html += "<div class='task-dur' style='color:var(--muted)'>Completed</div>";
+    html += "<button class='btn-end-task' style='margin-top:6px' onclick='requestResumeTaskAction(" + t.id + ")'>↩ REQUEST RESUME · طلب استكمال</button>";
   }
   html += "<button class='btn-end-task' style='margin-top:6px' onclick='openEditTaskModal(" + t.id + ")'>EDIT · تعديل</button>";
   html += "</div>";
@@ -7556,6 +7752,26 @@ async function resumeTaskAction(taskId) {
     renderPausedTasks();
     renderBrowsedTasks();
     showToast("v", "تم استكمال المهمة");
+  } catch(e) { showToast("!", e.message); }
+  showLoading(false);
+}
+
+// A finished task can't just be reopened by the employee — it needs the
+// admin's approval (same deadline-request flow/table as a long-pause or
+// manual deadline-change request, just tagged "resume_finished"). Once
+// approved the task comes back as "paused", and the normal RESUME button
+// above takes it from there — no separate resume-after-approval code needed.
+function requestResumeTaskAction(taskId) {
+  openModal("REQUEST RESUME · طلب استكمال تاسك منتهي", "هيتبعت طلب للأدمن يوافق على استكمال التاسك ده من جديد بمعاد تسليم جديد. متأكد؟", function() {
+    executeRequestResumeTask(taskId);
+  });
+}
+async function executeRequestResumeTask(taskId) {
+  showLoading(true);
+  try {
+    await apiRequest("/api/tasks/" + taskId + "/request-resume", "POST", {});
+    showToast("v", "تم إرسال طلب الاستكمال للأدمن");
+    await loadMyDeadlineRequests();
   } catch(e) { showToast("!", e.message); }
   showLoading(false);
 }
@@ -7760,12 +7976,33 @@ var notifPollInterval = null;
 var notifCache = [];
 var adminNotifCache = [];
 
+// Notification types that mean "the admin just changed your live attendance
+// or task state from Team Overview" — when one of these shows up as NEW,
+// the employee's own screen resyncs itself from the server right away
+// instead of waiting for a manual refresh. Piggybacks on the notification
+// poll that already runs every 8s, so it costs nothing extra.
+var ADMIN_FORCE_NOTIF_TYPES = { admin_force_signin: 1, admin_force_signout: 1, admin_force_task_end: 1, admin_force_task_pause: 1 };
+var lastSeenNotifId = -1; // -1 = haven't polled yet this session — first poll only primes the watermark, never resyncs
+
 async function fetchNotifications() {
   try {
     var res = await apiRequest("/api/notifications?audience=personal&limit=30", "GET");
     notifCache = res.notifications || [];
+    var needsResync = false;
+    if (lastSeenNotifId >= 0) {
+      for (var i = 0; i < notifCache.length; i++) {
+        var n = notifCache[i];
+        if (n.id > lastSeenNotifId && ADMIN_FORCE_NOTIF_TYPES[n.type]) needsResync = true;
+      }
+    }
+    for (var j = 0; j < notifCache.length; j++) { if (notifCache[j].id > lastSeenNotifId) lastSeenNotifId = notifCache[j].id; }
     updateBellState("notifBell", "notifBadge", res.unread_count);
     if (document.getElementById("notifPanel").classList.contains("open")) renderNotifPanel();
+    if (needsResync && user && user.role !== "admin") {
+      refreshAttendanceOnly();
+      refreshBreaksOnly();
+      refreshTasksOnly();
+    }
   } catch(e) { /* non-fatal — silent, don't interrupt the app for a notification fetch failure */ }
   if (user && user.role === "admin") {
     try {
