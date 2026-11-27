@@ -281,6 +281,7 @@ async function buildDeliveryContext(db, employeeIds, fromDateStr, toDateStr) {
 const DELIVERY_BUFFER_SECONDS = 6 * 3600; // ±6h "counts as on-time" window around the deadline
 
 function computeDeliveryStatus(task, actualEndMs, nowMs, isNonWorkingDay) {
+  if (task.no_deadline_needed) return { status: "no_deadline_needed" };
   if (!task.deadline_at) return { status: "no_deadline" };
   const deadlineMs = new Date(task.deadline_at + "Z").getTime();
   const deadlineDateStr = task.deadline_at.slice(0, 10);
@@ -323,7 +324,9 @@ function computeDeliveryStatus(task, actualEndMs, nowMs, isNonWorkingDay) {
 async function attachDeliveryStatus(db, tasks) {
   const nowMs = Date.now();
   const relevantTasks = tasks.filter((t) => t.deadline_at);
-  if (!relevantTasks.length) return tasks.map((t) => ({ ...t, delivery: { status: "no_deadline" } }));
+  if (!relevantTasks.length) {
+    return tasks.map((t) => ({ ...t, delivery: { status: t.no_deadline_needed ? "no_deadline_needed" : "no_deadline" } }));
+  }
 
   const employeeIds = [...new Set(relevantTasks.map((t) => t.employee_id))];
   let minDate = new Date(nowMs).toISOString().slice(0, 10);
@@ -578,6 +581,8 @@ export default {
       if (taskLongPauseMatch && method === "PATCH") return await longPauseTask(db, me, Number(taskLongPauseMatch[1]), body);
       const taskDeadlineReqMatch = path.match(/^\/api\/tasks\/(\d+)\/request-deadline-change$/);
       if (taskDeadlineReqMatch && method === "POST") return await requestDeadlineChange(db, me, Number(taskDeadlineReqMatch[1]), body, "manual");
+      const taskResumeReqMatch = path.match(/^\/api\/tasks\/(\d+)\/request-resume$/);
+      if (taskResumeReqMatch && method === "POST") return await requestResumeFinishedTask(db, me, Number(taskResumeReqMatch[1]), body);
       if (path === "/api/deadline-requests/mine" && method === "GET") return await myDeadlineRequests(db, me, url.searchParams.get("month"));
       const attachUploadMatch = path.match(/^\/api\/requests\/(leave|financial|offclock|permission)\/(\d+)\/attachment$/);
       if (attachUploadMatch && method === "POST") return await uploadRequestAttachment(db, me, attachUploadMatch[1], Number(attachUploadMatch[2]), body);
@@ -1019,6 +1024,31 @@ async function requestDeadlineChange(db, me, taskId, body, source) {
     args: [taskId, me.id, (body && body.reason) || (source === "long_pause" ? "وقوف طويل — محتاج تأجيل المعاد" : null), source],
   });
   await notifyAdmins(db, "new_request", "طلب تمديد ميعاد جديد", me.name + " طلب تمديد ميعاد تسليم تاسك", "task_deadline_request", res.rows[0].id);
+  return json({ request: res.rows[0] }, 201);
+}
+
+// Employee asks to reopen a task that's already finished. Stays pending
+// until the admin approves (which also sets the new deadline and reopens
+// the task as "paused", so the employee's existing RESUME button does the
+// rest) or rejects it (task stays finished, nothing changes). Reuses the
+// exact same task_deadline_requests table/approval flow as an ordinary
+// deadline-change request — just tagged with a different `source` so the
+// admin's requests list and the final report can tell them apart.
+async function requestResumeFinishedTask(db, me, taskId, body) {
+  const rows = await db.execute({ sql: "SELECT * FROM tasks WHERE id = ? AND employee_id = ?", args: [taskId, me.id] });
+  const task = rows.rows[0];
+  if (!task) return err("Task not found", 404);
+  if (!task.end_time) return err("التاسك ده لسه مش منتهي", 400);
+  const existing = await db.execute({
+    sql: "SELECT * FROM task_deadline_requests WHERE task_id = ? AND status = 'pending'",
+    args: [taskId],
+  });
+  if (existing.rows.length) return err("فيه طلب لسه معلق للتاسك ده بالفعل", 409);
+  const res = await db.execute({
+    sql: `INSERT INTO task_deadline_requests (task_id, employee_id, reason, source) VALUES (?,?,?,?) RETURNING *`,
+    args: [taskId, me.id, (body && body.reason) || null, "resume_finished"],
+  });
+  await notifyAdmins(db, "new_request", "طلب استكمال تاسك منتهي", me.name + " طلب يكمل الشغل في تاسك خلص بالفعل", "task_deadline_request", res.rows[0].id);
   return json({ request: res.rows[0] }, 201);
 }
 
@@ -2740,6 +2770,27 @@ function pinOkShared(env, body) {
   return !!env.ADMIN_PIN && !!body.pin && String(body.pin) === String(env.ADMIN_PIN);
 }
 
+// Loads just {id, name} for a target employee — the minimal shape the
+// reused signIn/signOut/pauseTask/longPauseTask/endTask/resumeTask
+// functions need, so an admin can trigger them "as" that employee while
+// every row they write still belongs to the employee, exactly as if the
+// employee had clicked the button themselves.
+async function loadTargetEmployee(db, employeeId) {
+  const res = await db.execute({ sql: "SELECT id, name FROM employees WHERE id = ?", args: [employeeId] });
+  return res.rows[0] || null;
+}
+
+// Audit trail for every admin-triggered live action on an employee's
+// attendance/tasks from Team Overview — separate from day_edit_log (which
+// is specifically for editing an existing recorded time) since these are
+// new live actions, not edits to a past value.
+async function logAdminAction(db, employeeId, actionType, detail, adminId) {
+  await db.execute({
+    sql: "INSERT INTO admin_action_log (employee_id, action_type, detail, performed_by) VALUES (?,?,?,?)",
+    args: [employeeId, actionType, detail, adminId],
+  });
+}
+
 async function handleAdmin(db, admin, path, method, body, url, env) {
   if (path === "/api/admin/employees" && method === "GET") {
     const res = await db.execute("SELECT * FROM employees WHERE is_active = 1 ORDER BY emp_code ASC");
@@ -2749,6 +2800,86 @@ async function handleAdmin(db, admin, path, method, body, url, env) {
 
   if (path === "/api/admin/employees/status" && method === "GET") {
     return await adminEmployeesStatus(db);
+  }
+
+  // ---------- live control from Team Overview: admin acts on an employee's
+  // behalf (sign in/out, end/pause/long-pause a task). Every action reuses
+  // the exact same core function the employee's own button calls — so the
+  // data and every downstream calculation stay identical — and is PIN
+  // protected, logged to admin_action_log for accountability, and sends the
+  // employee a notification explaining what happened and who did it (which
+  // also doubles as the "wake up and resync" signal their own screen picks
+  // up on the next notification poll). ----------
+  if (path.match(/^\/api\/admin\/employees\/(\d+)\/open-tasks$/) && method === "GET") {
+    const empId = Number(path.match(/^\/api\/admin\/employees\/(\d+)\/open-tasks$/)[1]);
+    const res = await db.execute({
+      sql: "SELECT * FROM tasks WHERE employee_id = ? AND end_time IS NULL AND deleted_at IS NULL ORDER BY created_at ASC",
+      args: [empId],
+    });
+    return json({ tasks: await attachDeliveryStatus(db, await attachSegments(db, res.rows)) });
+  }
+
+  const forceSignInMatch = path.match(/^\/api\/admin\/employees\/(\d+)\/force-signin$/);
+  if (forceSignInMatch && method === "POST") {
+    if (!pinOk(body)) return err("كود الأمان غلط", 403);
+    const target = await loadTargetEmployee(db, Number(forceSignInMatch[1]));
+    if (!target) return err("Employee not found", 404);
+    const result = await signIn(db, target);
+    if (result.status && result.status >= 400) return result;
+    await logAdminAction(db, target.id, "force_signin", "سجّل الإدمن حضور " + target.name + " نيابةً عنه", admin.id);
+    await createNotification(db, target.id, "admin_force_signin", "تسجيل حضور بواسطة الإدارة", "الإدارة سجّلت حضورك الآن", "attendance", 0);
+    return result;
+  }
+
+  const forceSignOutMatch = path.match(/^\/api\/admin\/employees\/(\d+)\/force-signout$/);
+  if (forceSignOutMatch && method === "POST") {
+    if (!pinOk(body)) return err("كود الأمان غلط", 403);
+    const target = await loadTargetEmployee(db, Number(forceSignOutMatch[1]));
+    if (!target) return err("Employee not found", 404);
+    const result = await signOut(db, target);
+    if (result.status && result.status >= 400) return result;
+    await logAdminAction(db, target.id, "force_signout", "سجّل الإدمن انصراف " + target.name + " نيابةً عنه", admin.id);
+    await createNotification(db, target.id, "admin_force_signout", "تسجيل انصراف بواسطة الإدارة", "الإدارة سجّلت انصرافك الآن", "attendance", 0);
+    return result;
+  }
+
+  const forceTaskEndMatch = path.match(/^\/api\/admin\/employees\/(\d+)\/tasks\/(\d+)\/force-end$/);
+  if (forceTaskEndMatch && method === "POST") {
+    if (!pinOk(body)) return err("كود الأمان غلط", 403);
+    const target = await loadTargetEmployee(db, Number(forceTaskEndMatch[1]));
+    if (!target) return err("Employee not found", 404);
+    const taskId = Number(forceTaskEndMatch[2]);
+    const result = await endTask(db, target, taskId, body);
+    if (result.status && result.status >= 400) return result;
+    await logAdminAction(db, target.id, "force_task_end", "أنهى الإدمن تاسك رقم " + taskId + " لـ " + target.name, admin.id);
+    await createNotification(db, target.id, "admin_force_task_end", "تم إنهاء تاسك بواسطة الإدارة", "الإدارة أنهت تاسك كان شغال عندك", "task", taskId);
+    return result;
+  }
+
+  const forceTaskPauseMatch = path.match(/^\/api\/admin\/employees\/(\d+)\/tasks\/(\d+)\/force-pause$/);
+  if (forceTaskPauseMatch && method === "POST") {
+    if (!pinOk(body)) return err("كود الأمان غلط", 403);
+    const target = await loadTargetEmployee(db, Number(forceTaskPauseMatch[1]));
+    if (!target) return err("Employee not found", 404);
+    const taskId = Number(forceTaskPauseMatch[2]);
+    const result = await pauseTask(db, target, taskId);
+    if (result.status && result.status >= 400) return result;
+    await logAdminAction(db, target.id, "force_task_pause", "وقّف الإدمن تاسك رقم " + taskId + " لـ " + target.name + " (وقوف مؤقت)", admin.id);
+    await createNotification(db, target.id, "admin_force_task_pause", "تم إيقاف تاسك مؤقتًا بواسطة الإدارة", "الإدارة وقفت تاسك كان شغال عندك مؤقتًا", "task", taskId);
+    return result;
+  }
+
+  const forceTaskLongPauseMatch = path.match(/^\/api\/admin\/employees\/(\d+)\/tasks\/(\d+)\/force-long-pause$/);
+  if (forceTaskLongPauseMatch && method === "POST") {
+    if (!pinOk(body)) return err("كود الأمان غلط", 403);
+    const target = await loadTargetEmployee(db, Number(forceTaskLongPauseMatch[1]));
+    if (!target) return err("Employee not found", 404);
+    const taskId = Number(forceTaskLongPauseMatch[2]);
+    const result = await longPauseTask(db, target, taskId, body);
+    if (result.status && result.status >= 400) return result;
+    await logAdminAction(db, target.id, "force_task_long_pause", "وقّف الإدمن تاسك رقم " + taskId + " لـ " + target.name + " (وقوف طويل) — اتفتح طلب تمديد ميعاد", admin.id);
+    await createNotification(db, target.id, "admin_force_task_pause", "تم إيقاف تاسك بواسطة الإدارة (وقوف طويل)", "الإدارة وقفت تاسك كان شغال عندك وقوف طويل — هيتفتح طلب تمديد ميعاد تلقائيًا", "task", taskId);
+    return result;
   }
 
   if (path === "/api/admin/birthdays" && method === "GET") {
@@ -2781,14 +2912,25 @@ async function handleAdmin(db, admin, path, method, body, url, env) {
 
   const setDeadlineMatch = path.match(/^\/api\/admin\/tasks\/(\d+)\/deadline$/);
   if (setDeadlineMatch && method === "PATCH") {
-    const missing = requireFields(body, ["deadline_date", "deadline_hour"]);
-    if (missing) return err(`Missing field: ${missing}`);
     const taskId = Number(setDeadlineMatch[1]);
-    const deadlineAt = cairoLocalToUtcString(body.deadline_date, body.deadline_hour);
-    await db.execute({
-      sql: "UPDATE tasks SET deadline_at = ?, deadline_set_by = ?, deadline_set_at = datetime('now') WHERE id = ?",
-      args: [deadlineAt, admin.id, taskId],
-    });
+    if (body.no_deadline_needed) {
+      // Explicit "this task doesn't need a deadline" — distinct from simply
+      // not having set one yet, so it sits in its own bucket everywhere
+      // (Set Deadlines screen, Delivery Status report) instead of looking
+      // like a pending/overdue task.
+      await db.execute({
+        sql: "UPDATE tasks SET deadline_at = NULL, no_deadline_needed = 1, deadline_set_by = ?, deadline_set_at = datetime('now') WHERE id = ?",
+        args: [admin.id, taskId],
+      });
+    } else {
+      const missing = requireFields(body, ["deadline_date", "deadline_hour"]);
+      if (missing) return err(`Missing field: ${missing}`);
+      const deadlineAt = cairoLocalToUtcString(body.deadline_date, body.deadline_hour);
+      await db.execute({
+        sql: "UPDATE tasks SET deadline_at = ?, no_deadline_needed = 0, deadline_set_by = ?, deadline_set_at = datetime('now') WHERE id = ?",
+        args: [deadlineAt, admin.id, taskId],
+      });
+    }
     const updated = await db.execute({ sql: "SELECT * FROM tasks WHERE id = ?", args: [taskId] });
     if (!updated.rows[0]) return err("Task not found", 404);
     return json({ task: (await attachDeliveryStatus(db, await attachSegments(db, updated.rows)))[0] });
@@ -2830,18 +2972,32 @@ async function handleAdmin(db, admin, path, method, body, url, env) {
       const missing = requireFields(body, ["deadline_date", "deadline_hour"]);
       if (missing) return err(`Missing field: ${missing}`);
       newDeadlineAt = cairoLocalToUtcString(body.deadline_date, body.deadline_hour);
-      await db.execute({
-        sql: "UPDATE tasks SET deadline_at = ?, deadline_set_by = ?, deadline_set_at = datetime('now') WHERE id = ?",
-        args: [newDeadlineAt, admin.id, request.task_id],
-      });
+      if (request.source === "resume_finished") {
+        // Reopen the task as "paused" (not auto-started) — it then shows up
+        // in the employee's own paused-tasks list and their existing RESUME
+        // button inserts a fresh segment exactly like any other resume, so
+        // the segment timeline and total-duration math need no new code.
+        await db.execute({
+          sql: "UPDATE tasks SET deadline_at = ?, deadline_set_by = ?, deadline_set_at = datetime('now'), end_time = NULL, duration = NULL, paused = 1, reopen_count = reopen_count + 1 WHERE id = ?",
+          args: [newDeadlineAt, admin.id, request.task_id],
+        });
+      } else {
+        await db.execute({
+          sql: "UPDATE tasks SET deadline_at = ?, deadline_set_by = ?, deadline_set_at = datetime('now') WHERE id = ?",
+          args: [newDeadlineAt, admin.id, request.task_id],
+        });
+      }
     }
     await db.execute({
       sql: "UPDATE task_deadline_requests SET status = ?, new_deadline_at = ?, decided_by = ?, decided_at = datetime('now') WHERE id = ?",
       args: [body.action === "approve" ? "approved" : "rejected", newDeadlineAt, admin.id, reqId],
     });
+    const isResume = request.source === "resume_finished";
     await createNotification(
       db, request.employee_id, "request_decided",
-      body.action === "approve" ? "تم قبول طلب تمديد الميعاد" : "تم رفض طلب تمديد الميعاد",
+      body.action === "approve"
+        ? (isResume ? "تم قبول طلب استكمال التاسك — اتحدد ميعاد جديد وتقدر تكمل الشغل فيه" : "تم قبول طلب تمديد الميعاد")
+        : (isResume ? "تم رفض طلب استكمال التاسك" : "تم رفض طلب تمديد الميعاد"),
       null, "task_deadline_request", reqId
     );
     return json({ ok: true });
@@ -4115,7 +4271,14 @@ async function adminEmployeesStatus(db) {
       if (attRows[i].action === "sign_out" && attRows[i].date === today) { lastSignOutToday = attRows[i]; break; }
     }
 
-    const base = { id: emp.id, emp_code: emp.emp_code, name: emp.name };
+    // Today's breaks, closed ones first — each with start/end/duration so
+    // Team Overview can show the full list under the employee's name, even
+    // when they've taken more than one break today.
+    const breaksToday = brkRows
+      .filter((b) => !!b.end_time)
+      .map((b) => ({ start_time: b.start_time, end_time: b.end_time, duration: b.duration }));
+
+    const base = { id: emp.id, emp_code: emp.emp_code, name: emp.name, breaks_today: breaksToday };
 
     if (openBreak) {
       return { ...base, status: "break", since: openBreak.created_at, break_start_time: openBreak.start_time };
