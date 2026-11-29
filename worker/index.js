@@ -134,6 +134,22 @@ function isWeekendStr(dateStr) {
   const p = cairoParts(d);
   return p.weekday === "Fri" || p.weekday === "Sat";
 }
+// From November 2026 the old automatic "x2 on weekly-off / official-holiday
+// days" rule is retired. A day worked on such a date now counts like any
+// other worked day (x1) unless an admin decides it is a "double" day via a
+// holiday-work request. Dates BEFORE this cut-off keep the legacy automatic
+// x2 exactly as before, so every older month's report stays unchanged.
+const HOLIDAY_RULE_START = "2026-11-01";
+
+// Is this calendar date a weekly-off day or an official holiday? Weekly off
+// wins if both apply (matches the report's own precedence).
+async function holidayWorkKind(db, dateStr) {
+  if (isWeekendStr(dateStr)) return { kind: "weekend", label: null };
+  const h = await db.execute({ sql: "SELECT label FROM official_holidays WHERE date = ?", args: [dateStr] });
+  if (h.rows[0]) return { kind: "official_holiday", label: h.rows[0].label || null };
+  return null;
+}
+
 // Every date from startStr to endStr inclusive that isn't a weekly off day —
 // this is what actually gets deducted from a leave balance (weekends inside
 // a multi-day leave span don't cost the employee anything, same as any
@@ -777,8 +793,37 @@ async function signIn(db, me) {
     }
   }
 
+  // Sign-in on a weekly-off / official-holiday day (from Nov 2026 on): open
+  // a request for the admin to decide whether the day counts normally (x1)
+  // or double (x2). One request per employee per date. Wrapped so it can
+  // NEVER block a sign-in (e.g. if the schema isn't migrated yet).
+  let holidayWorkRequest = null;
+  try {
+    if (today >= HOLIDAY_RULE_START) {
+      const hk = await holidayWorkKind(db, today);
+      if (hk) {
+        const exist = await db.execute({
+          sql: "SELECT * FROM holiday_work_requests WHERE employee_id = ? AND date = ?",
+          args: [me.id, today],
+        });
+        if (exist.rows.length) {
+          holidayWorkRequest = exist.rows[0];
+        } else {
+          const ins = await db.execute({
+            sql: "INSERT INTO holiday_work_requests (employee_id, date, day_kind, holiday_label) VALUES (?,?,?,?) RETURNING *",
+            args: [me.id, today, hk.kind, hk.label],
+          });
+          holidayWorkRequest = ins.rows[0];
+          const dayAr = hk.kind === "weekend" ? "إجازة أسبوعية" : ("إجازة رسمية" + (hk.label ? " (" + hk.label + ")" : ""));
+          await createNotification(db, me.id, "holiday_work_request", "حضور في يوم إجازة", "سجّلت حضور في " + dayAr + " — الإدارة هتحدد اليوم يتحسب عادي ولا بيومين", "holiday_work_request", ins.rows[0].id);
+          await notifyAdmins(db, "holiday_work_request", "حضور في يوم إجازة محتاج قرار", fn + " سجّل حضور في " + dayAr + " (" + today + ")", "holiday_work_request", ins.rows[0].id);
+        }
+      }
+    }
+  } catch (e) { /* non-fatal */ }
+
   await notifyAdmins(db, "activity_sign_in", "تسجيل حضور", fn + " سجّل حضور الساعة " + t, "attendance", res.rows[0].id);
-  return json({ entry: res.rows[0], late_arrival: lateArrival }, 201);
+  return json({ entry: res.rows[0], late_arrival: lateArrival, holiday_work_request: holidayWorkRequest }, 201);
 }
 
 async function signOut(db, me) {
@@ -1935,7 +1980,7 @@ async function monthlyReport(db, employeeId, monthStr) {
     monthPrefix = `${year}-${String(month).padStart(2, "0")}`;
   }
 
-  const [attRows, leaveRows, otRows, holidayRows, finRows, offRows, permRows, penaltyRows, projectRows, breakRows, bonusRows, lateRows, deadlineTaskRows, dayTaskRows] = await Promise.all([
+  const [attRows, leaveRows, otRows, holidayRows, finRows, offRows, permRows, penaltyRows, projectRows, breakRows, bonusRows, lateRows, deadlineTaskRows, dayTaskRows, holidayWorkRows] = await Promise.all([
     db.execute({
       sql: "SELECT * FROM attendance WHERE employee_id = ? AND date BETWEEN ? AND ? ORDER BY created_at ASC",
       args: [employeeId, firstDay, addDaysToDateStr(lastDay, 1)],
@@ -2004,7 +2049,30 @@ async function monthlyReport(db, employeeId, monthStr) {
             WHERE t.employee_id = ? AND ts.date BETWEEN ? AND ? AND t.deleted_at IS NULL`,
       args: [employeeId, firstDay, lastDay],
     }),
+    // Admin decisions on weekly-off / holiday work days (Nov 2026 onward).
+    // If the table isn't there yet the report degrades to "no decisions"
+    // instead of failing.
+    db.execute({
+      sql: "SELECT * FROM holiday_work_requests WHERE employee_id = ? AND date BETWEEN ? AND ?",
+      args: [employeeId, firstDay, lastDay],
+    }).catch(() => ({ rows: [] })),
   ]);
+
+  const holidayWorkByDate = {};
+  for (const r of holidayWorkRows.rows) holidayWorkByDate[r.date] = r;
+
+  // Multiplier for a day worked on a weekly-off day / official holiday.
+  // Legacy dates (before the cut-off) are always x2. From the cut-off on it
+  // is x1 unless the admin decided "double"; an undecided (pending) day is
+  // counted x1 for now and is flagged so it is obvious a decision is due.
+  const holidayWorkInfo = (dateStr) => {
+    if (dateStr < HOLIDAY_RULE_START) return { multiplier: 2, decision_status: "legacy", decision: null };
+    const hw = holidayWorkByDate[dateStr];
+    if (!hw) return { multiplier: 1, decision_status: "none", decision: null };
+    if (hw.status === "decided" && hw.decision === "double") return { multiplier: 2, decision_status: "decided", decision: "double" };
+    if (hw.status === "decided") return { multiplier: 1, decision_status: "decided", decision: "normal" };
+    return { multiplier: 1, decision_status: "pending", decision: null };
+  };
 
   const leaveByDate = {};
   for (const r of leaveRows.rows) {
@@ -2031,9 +2099,12 @@ async function monthlyReport(db, employeeId, monthStr) {
   let totalCountedSeconds = 0;
   let totalActualSeconds = 0;
   let totalOvertimeSeconds = 0;
-  let totalHolidayBonusSeconds = 0;  // extra half from doubling worked-holiday hours
+  let totalHolidayBonusSeconds = 0;  // actual hours worked on holidays that are counted x2 (legacy auto, or admin "double")
   let totalHolidayOffSeconds = 0;    // auto-granted 8h on unworked holidays
-  let totalWeekendBonusSeconds = 0;  // extra half from doubling worked-weekend hours
+  let totalWeekendBonusSeconds = 0;  // actual hours worked on weekly-off days that are counted x2 (legacy auto, or admin "double")
+  let totalHolidayNormalSeconds = 0; // actual hours worked on holidays counted x1 (Nov 2026 onward)
+  let totalWeekendNormalSeconds = 0; // actual hours worked on weekly-off days counted x1 (Nov 2026 onward)
+  let holidayWorkPendingCount = 0;   // worked weekly-off/holiday days still awaiting the admin's decision
   let requiredSeconds = 0;           // baseline hours the employee was expected to work this month so far
   let totalUncountedOvertimeSeconds = 0; // worked past required, but no overtime-enabled project that day
   let totalRegularWorkSeconds = 0;   // capped (<=8h/day) portion of ordinary worked days
@@ -2094,11 +2165,14 @@ async function monthlyReport(db, employeeId, monthStr) {
       // either unless the employee actually worked it (then doubled).
       const actualSeconds = sessionsByDate[dateStr] || 0;
       if (actualSeconds > 0) {
-        const countedSeconds = actualSeconds * 2;
+        const hwi = holidayWorkInfo(dateStr);
+        const countedSeconds = actualSeconds * hwi.multiplier;
         totalActualSeconds += actualSeconds;
         totalCountedSeconds += countedSeconds;
-        totalWeekendBonusSeconds += actualSeconds;
+        if (hwi.multiplier === 2) totalWeekendBonusSeconds += actualSeconds; else totalWeekendNormalSeconds += actualSeconds;
+        if (hwi.decision_status === "pending" || hwi.decision_status === "none") holidayWorkPendingCount++;
         days.push({ date: dateStr, status: "weekend_worked", actual_seconds: actualSeconds, counted_seconds: countedSeconds,
+          multiplier: hwi.multiplier, decision_status: hwi.decision_status, decision: hwi.decision,
           sign_in_time: times.in_time || null, sign_out_time: times.out_time || null, break_seconds: breakSecs });
       } else {
         days.push({ date: dateStr, status: "weekend", counted_seconds: 0, break_seconds: breakSecs });
@@ -2112,13 +2186,16 @@ async function monthlyReport(db, employeeId, monthStr) {
       // required, not counted unless actually worked (then doubled).
       const actualSeconds = sessionsByDate[dateStr] || 0;
       if (actualSeconds > 0) {
-        const countedSeconds = actualSeconds * 2;
+        const hwi = holidayWorkInfo(dateStr);
+        const countedSeconds = actualSeconds * hwi.multiplier;
         totalActualSeconds += actualSeconds;
         totalCountedSeconds += countedSeconds;
-        totalHolidayBonusSeconds += actualSeconds;
+        if (hwi.multiplier === 2) totalHolidayBonusSeconds += actualSeconds; else totalHolidayNormalSeconds += actualSeconds;
+        if (hwi.decision_status === "pending" || hwi.decision_status === "none") holidayWorkPendingCount++;
         days.push({
           date: dateStr, status: "official_holiday_worked", holiday_label: holiday.label,
           actual_seconds: actualSeconds, counted_seconds: countedSeconds,
+          multiplier: hwi.multiplier, decision_status: hwi.decision_status, decision: hwi.decision,
           sign_in_time: times.in_time || null, sign_out_time: times.out_time || null, break_seconds: breakSecs,
         });
       } else {
@@ -2313,6 +2390,9 @@ async function monthlyReport(db, employeeId, monthStr) {
       weekend_bonus_hours: +(totalWeekendBonusSeconds / 3600).toFixed(2),
       weekend_actual_hours: +(totalWeekendBonusSeconds / 3600).toFixed(2),
       weekend_counted_hours: +((totalWeekendBonusSeconds * 2) / 3600).toFixed(2),
+      holiday_normal_hours: +(totalHolidayNormalSeconds / 3600).toFixed(2),
+      weekend_normal_hours: +(totalWeekendNormalSeconds / 3600).toFixed(2),
+      holiday_work_pending_count: holidayWorkPendingCount,
       required_hours: requiredHours,
     },
     late_arrivals: {
@@ -2791,7 +2871,43 @@ async function logAdminAction(db, employeeId, actionType, detail, adminId) {
   });
 }
 
+// Opens a pending holiday-work request for every worked weekly-off /
+// official-holiday date (from the rule's start date) that doesn't have one
+// yet — covers sign-ins that predate this feature going live, admin-made day
+// edits, and holidays added after the fact. Idempotent (UNIQUE employee+date)
+// and silent (no notification flood). Called whenever the admin loads the list.
+async function ensureHolidayWorkRequests(db) {
+  const today = cairoDateStr();
+  const [signIns, holidays, existing] = await Promise.all([
+    db.execute({ sql: "SELECT DISTINCT employee_id, date FROM attendance WHERE action = 'sign_in' AND date >= ? AND date <= ?", args: [HOLIDAY_RULE_START, today] }),
+    db.execute({ sql: "SELECT date, label FROM official_holidays WHERE date >= ?", args: [HOLIDAY_RULE_START] }),
+    db.execute({ sql: "SELECT employee_id, date FROM holiday_work_requests WHERE date >= ?", args: [HOLIDAY_RULE_START] }),
+  ]);
+  const holidayLabel = {};
+  for (const h of holidays.rows) holidayLabel[h.date] = h.label || null;
+  const have = new Set(existing.rows.map((r) => r.employee_id + "|" + r.date));
+  for (const s of signIns.rows) {
+    if (have.has(s.employee_id + "|" + s.date)) continue;
+    const weekend = isWeekendStr(s.date);
+    const isHoliday = Object.prototype.hasOwnProperty.call(holidayLabel, s.date);
+    if (!weekend && !isHoliday) continue;
+    await db.execute({
+      sql: "INSERT OR IGNORE INTO holiday_work_requests (employee_id, date, day_kind, holiday_label) VALUES (?,?,?,?)",
+      args: [s.employee_id, s.date, weekend ? "weekend" : "official_holiday", weekend ? null : holidayLabel[s.date]],
+    });
+  }
+}
+
 async function handleAdmin(db, admin, path, method, body, url, env) {
+  // Lightweight PIN check — lets the UI unlock a sensitive screen once (e.g.
+  // Team Overview → Manage) instead of asking for the PIN on every click.
+  // The actions inside still send the PIN themselves, so the server stays
+  // the one enforcing it on every write.
+  if (path === "/api/admin/verify-pin" && method === "POST") {
+    if (!pinOkShared(env, body || {})) return err("كود الأمان غلط", 403);
+    return json({ ok: true });
+  }
+
   if (path === "/api/admin/employees" && method === "GET") {
     const res = await db.execute("SELECT * FROM employees WHERE is_active = 1 ORDER BY emp_code ASC");
     const salaryMap = await getCurrentSalaryMap(db, res.rows.map((e) => e.id));
@@ -3454,6 +3570,76 @@ async function handleAdmin(db, admin, path, method, body, url, env) {
       sql: "UPDATE late_arrivals SET status = 'pending', penalty_id = NULL, decided_by = NULL, decided_at = NULL WHERE id = ?",
       args: [laId],
     });
+    return json({ ok: true });
+  }
+
+  // ---------- holiday work (شغل في إجازة) — admin decides: normal day (x1) or double (x2) ----------
+  // A request is opened automatically when someone signs in on a weekly-off
+  // day or official holiday (from Nov 2026). Until decided it counts x1.
+  if (path === "/api/admin/holiday-work-requests" && method === "GET") {
+    await ensureHolidayWorkRequests(db);
+    const employeeId = url.searchParams.get("employee_id");
+    const status = url.searchParams.get("status"); // pending | decided
+    const month = monthLikePattern(url.searchParams.get("month"));
+    let sql = `SELECT hw.*, e.name as employee_name, e.emp_code, a.name as decided_by_name FROM holiday_work_requests hw
+               JOIN employees e ON e.id = hw.employee_id
+               LEFT JOIN employees a ON a.id = hw.decided_by
+               WHERE hw.date LIKE ?`;
+    const args = [month];
+    if (employeeId) { sql += " AND hw.employee_id = ?"; args.push(Number(employeeId)); }
+    if (status) { sql += " AND hw.status = ?"; args.push(status); }
+    sql += " ORDER BY hw.date DESC, hw.id DESC";
+    const res = await db.execute({ sql, args });
+    // Hours actually worked that day (sign-in→sign-out pairs), so the admin
+    // sees what the decision is worth before choosing.
+    // One attendance query for the whole list (not one per row) to keep the
+    // request count flat no matter how many rows there are.
+    const secsByKey = {};
+    if (res.rows.length) {
+      const dates = res.rows.map((r) => r.date).sort();
+      const empIds = [...new Set(res.rows.map((r) => Number(r.employee_id)))];
+      const att = await db.execute({
+        sql: `SELECT employee_id, date, action, created_at FROM attendance
+              WHERE employee_id IN (${empIds.map(() => "?").join(",")}) AND date BETWEEN ? AND ?
+              ORDER BY employee_id ASC, created_at ASC`,
+        args: [...empIds, dates[0], dates[dates.length - 1]],
+      });
+      const pendingByEmp = {};
+      for (const e of att.rows) {
+        if (e.action === "sign_in") pendingByEmp[e.employee_id] = e;
+        else if (e.action === "sign_out" && pendingByEmp[e.employee_id]) {
+          const p = pendingByEmp[e.employee_id];
+          const d = (new Date(e.created_at + "Z").getTime() - new Date(p.created_at + "Z").getTime()) / 1000;
+          if (d > 0) {
+            const key = p.employee_id + "|" + p.date; // attributed to the sign-in date, same as the report
+            secsByKey[key] = (secsByKey[key] || 0) + Math.floor(d);
+          }
+          pendingByEmp[e.employee_id] = null;
+        }
+      }
+    }
+    const rows = res.rows.map((r) => ({ ...r, worked_seconds: secsByKey[r.employee_id + "|" + r.date] || 0 }));
+    return json({ holiday_work_requests: rows });
+  }
+  const holidayWorkDecideMatch = path.match(/^\/api\/admin\/holiday-work-requests\/(\d+)\/decide$/);
+  if (holidayWorkDecideMatch && method === "POST") {
+    if (!pinOk(body)) return err("كود الأمان غلط", 403);
+    const hwId = Number(holidayWorkDecideMatch[1]);
+    const decision = body.decision;
+    if (decision !== "normal" && decision !== "double") return err("القرار لازم يكون يوم عادي أو يوم بيومين");
+    const cur = await db.execute({ sql: "SELECT * FROM holiday_work_requests WHERE id = ?", args: [hwId] });
+    const hw = cur.rows[0];
+    if (!hw) return err("Request not found", 404);
+    await db.execute({
+      sql: "UPDATE holiday_work_requests SET status = 'decided', decision = ?, decided_by = ?, decided_at = datetime('now') WHERE id = ?",
+      args: [decision, admin.id, hwId],
+    });
+    await createNotification(
+      db, hw.employee_id, "holiday_work_decided",
+      decision === "double" ? "يوم " + hw.date + " اتحسب بيومين" : "يوم " + hw.date + " اتحسب يوم عادي",
+      decision === "double" ? "الإدارة حسبت شغلك في يوم الإجازة ده ×2" : "الإدارة حسبت شغلك في يوم الإجازة ده يوم عادي ×1",
+      "holiday_work_request", hwId
+    );
     return json({ ok: true });
   }
 
