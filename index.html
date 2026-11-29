@@ -297,6 +297,9 @@ textarea{resize:vertical;min-height:76px;}
 #scrollTopBtn.show{display:flex;}
 #scrollTopBtn:hover{opacity:0.8;}
 .modal-overlay.active{display:flex;}
+/* Confirmation / PIN dialogs must always sit ABOVE any other open modal (e.g. the Team Overview Manage
+   window) — same z-index + earlier position in the page used to put them behind it. */
+#modalOverlay,#pinModalOverlay{z-index:10050;}
 .modal{background:var(--card);border:1px solid var(--border);padding:28px;max-width:400px;width:100%;animation:cardIn 0.2s ease;}
 .modal h3{font-family:'Bebas Neue',sans-serif;font-size:26px;letter-spacing:2px;margin-bottom:8px;}
 .modal p{color:var(--muted);font-size:16px;margin-bottom:22px;line-height:1.7;}
@@ -1163,6 +1166,30 @@ textarea{resize:vertical;min-height:76px;}
 </div>
 <button class="btn-add" onclick="addOfficialHoliday()">+ ADD HOLIDAY · إضافة إجازة</button>
 <div id="adminHolidaysList" style="margin-top:14px"><div class="empty-log">No holidays this month</div></div>
+</div>
+<div class="task-form" id="section-holiday-work-wrap">
+<div class="settings-label" id="section-holiday-work" style="color:var(--warn)">Weekend &amp; Holiday Work <span class="fla">الشغل في الجمعة/السبت/الإجازات الرسمية — قرار الإدارة</span></div>
+<div class="sec-sub" style="margin-bottom:12px">أي حضور في يوم جمعة أو سبت أو إجازة رسمية (من نوفمبر 2026) بيتسجل هنا تلقائي — اختار يوم عادي ×1 أو يوم بيومين ×2. لحد ما تقرر بيتحسب عادي ×1.</div>
+<div class="form-row">
+<div class="fg" style="margin:0">
+<div class="fl">Employee <span class="fla">الموظف</span></div>
+<select id="hwFilterEmployee" onchange="refreshHolidayWorkOnly()"><option value="">-- All Employees · كل الموظفين --</option></select>
+</div>
+<div class="fg" style="margin:0">
+<div class="fl">Status <span class="fla">الحالة</span></div>
+<select id="hwFilterStatus" onchange="refreshHolidayWorkOnly()">
+<option value="">All · الكل</option>
+<option value="pending">Pending · منتظر قرار</option>
+<option value="decided">Decided · اتقرر</option>
+</select>
+</div>
+<div class="fg" style="margin:0">
+<div class="fl">Month <span class="fla">الشهر</span></div>
+<input type="month" id="hwFilterMonth" onchange="refreshHolidayWorkOnly()"/>
+<label class="all-months-toggle"><input type="checkbox" id="hwFilterMonthAll" onchange="onAllMonthsToggle('hwFilterMonth','hwFilterMonthAll'); refreshHolidayWorkOnly();"/><span>All Months · كل الشهور</span></label>
+</div>
+</div>
+<div id="adminHolidayWorkList"><div class="empty-log">No weekend/holiday work this month</div></div>
 </div>
 <div class="task-form" id="section-late-arrivals">
 <div class="settings-label" id="section-late-arrivals-title" style="color:var(--danger)">Late Arrivals <span class="fla">تأخيرات (بعد 11:10 ص)</span></div>
@@ -2081,6 +2108,7 @@ textarea{resize:vertical;min-height:76px;}
 <a onclick="jumpTo('section-client-management')">إدارة العملاء</a>
 <a onclick="jumpTo('section-projects')">المشاريع</a>
 <a onclick="jumpTo('section-salary')">إعدادات الراتب</a>
+<a onclick="jumpTo('section-holiday-work')">شغل الإجازات</a>
 <a onclick="jumpTo('section-late-arrivals-title')">التأخيرات</a>
 <a onclick="jumpTo('section-penalties')">الجزاءات</a>
 <a onclick="jumpTo('section-bonuses')">المكافآت</a>
@@ -3273,6 +3301,8 @@ async function loadAdminData() {
     loadDailyTasksBrowser();
     populateLateArrFilterEmployee();
     refreshLateArrivalsOnly();
+    populateHwFilterEmployee();
+    refreshHolidayWorkOnly(true);
     populateProjectCostSelects();
     onProjCostModeChange();
     onTxTypeChange();
@@ -3957,6 +3987,9 @@ function renderSetDeadlineTasksList(tasks) {
     html += "</div>";
     html += "<div class='fl-hint' style='margin-top:6px'>" + t.name + (t.description ? " — " + t.description : "") + " — بدأ: " + t.start_time + " (" + t.date + ")</div>";
     html += "<button class='btn-end-task' style='margin-top:8px' onclick='openSetDeadlineModal(" + t.id + ", " + JSON.stringify(t.deadline_at || null) + ", " + t.employee_id + ", " + (t.no_deadline_needed ? "true" : "false") + ")'>" + (hasDeadline ? "EDIT DEADLINE · تعديل الميعاد" : "SET DEADLINE · تحديد ميعاد") + "</button>";
+    if (!t.no_deadline_needed) {
+      html += " <button class='btn-end-task' style='margin-top:8px;color:var(--muted);border-color:var(--muted)' onclick='markNoDeadlineNeeded(" + t.id + ")'>NO DEADLINE · مش هيتحدد ليه ميعاد</button>";
+    }
     html += "</div>";
     return html;
   };
@@ -4009,6 +4042,20 @@ function openSetDeadlineModal(taskId, currentDeadlineAt, employeeId, noDeadlineN
   document.getElementById("setDeadlineNoneNeeded").checked = !!noDeadlineNeeded;
   onSetDeadlineNoneNeededToggle();
   document.getElementById("setDeadlineModalOverlay").classList.add("active");
+}
+// One-click "this task will never get a deadline" straight from the task row
+// (same effect as ticking the box inside the Set Deadline window): it moves
+// into its own "No Deadline Needed" group, apart from "No Deadline Yet".
+function markNoDeadlineNeeded(taskId) {
+  openModal("NO DEADLINE · مش هيتحدد ميعاد", "التاسك ده مش هيتحدد ليه ميعاد خالص، وهيتنقل لقسم \"مش محتاج ميعاد\" (مختلف عن \"لسه من غير ميعاد\"). لو كان ليه ميعاد هيتشال. تأكيد؟", async function() {
+    showLoading(true);
+    try {
+      await apiRequest("/api/admin/tasks/" + taskId + "/deadline", "PATCH", { no_deadline_needed: true });
+      showToast("v", "تم تعليم التاسك كـ مش محتاج ميعاد");
+      await refreshAllDeadlineViews();
+    } catch(e) { showToast("!", e.message); }
+    showLoading(false);
+  });
 }
 function closeSetDeadlineModal() {
   document.getElementById("setDeadlineModalOverlay").classList.remove("active");
@@ -4472,15 +4519,34 @@ function renderEmpStatus() {
 // so attendance/task data and every calculation stay 100% consistent.
 var empManageCurrentId = null;
 
+// The PIN is asked ONCE, when the admin opens Manage (verified by the server),
+// and kept only in memory while the window is open. Each action inside is a
+// plain confirmation (no PIN typing per click) but still sends the PIN so the
+// server enforces it on every write. Closing the window forgets it. Day Edit
+// keeps its own PIN prompt at Save.
+var empManagePin = null;
+
 function openEmpManageModal(empId, empLabel) {
-  empManageCurrentId = empId;
-  document.getElementById("empManageNameLabel").textContent = empLabel || "";
-  document.getElementById("empManageModalOverlay").classList.add("active");
-  loadEmpManageDetail();
+  openPinModal("MANAGE · إدارة الموظف", "ادخل كود الأمان لفتح التحكم في " + (empLabel || "الموظف") + ":", function(pin) {
+    verifyAndOpenEmpManage(empId, empLabel, pin);
+  });
+}
+async function verifyAndOpenEmpManage(empId, empLabel, pin) {
+  showLoading(true);
+  try {
+    await apiRequest("/api/admin/verify-pin", "POST", { pin: pin });
+    empManagePin = pin;
+    empManageCurrentId = empId;
+    document.getElementById("empManageNameLabel").textContent = empLabel || "";
+    document.getElementById("empManageModalOverlay").classList.add("active");
+    loadEmpManageDetail();
+  } catch(e) { showToast("!", e.message); }
+  showLoading(false);
 }
 function closeEmpManageModal() {
   document.getElementById("empManageModalOverlay").classList.remove("active");
   empManageCurrentId = null;
+  empManagePin = null;
 }
 async function loadEmpManageDetail() {
   var el = document.getElementById("empManageContent");
@@ -4549,35 +4615,30 @@ async function empManageAfterAction(successMsg) {
   await loadEmpManageDetail();
 }
 
+// Plain confirmation (no PIN prompt) — the PIN was already verified when
+// Manage was opened. Captures the employee id now so it can't drift.
+function empManageConfirm(title, msg, path, successMsg) {
+  openModal(title, msg, function() { executeEmpManageAction(path, empManagePin, successMsg); });
+}
 function empManageForceSignIn() {
-  var id = empManageCurrentId;
-  openPinModal("SIGN IN · تسجيل حضور", "ادخل كود الأمان للتأكيد:", function(pin) {
-    executeEmpManageAction("/api/admin/employees/" + id + "/force-signin", pin, "تم تسجيل الحضور");
-  });
+  empManageConfirm("SIGN IN · تسجيل حضور", "هيتسجل حضور الموظف دلوقتي نيابةً عنه. تأكيد؟",
+    "/api/admin/employees/" + empManageCurrentId + "/force-signin", "تم تسجيل الحضور");
 }
 function empManageForceSignOut() {
-  var id = empManageCurrentId;
-  openPinModal("SIGN OUT · تسجيل انصراف", "ادخل كود الأمان للتأكيد:", function(pin) {
-    executeEmpManageAction("/api/admin/employees/" + id + "/force-signout", pin, "تم تسجيل الانصراف");
-  });
+  empManageConfirm("SIGN OUT · تسجيل انصراف", "هيتسجل انصراف الموظف دلوقتي نيابةً عنه. تأكيد؟",
+    "/api/admin/employees/" + empManageCurrentId + "/force-signout", "تم تسجيل الانصراف");
 }
 function empManageForceTaskEnd(taskId) {
-  var id = empManageCurrentId;
-  openPinModal("END TASK · إنهاء المهمة", "ادخل كود الأمان للتأكيد:", function(pin) {
-    executeEmpManageAction("/api/admin/employees/" + id + "/tasks/" + taskId + "/force-end", pin, "تم إنهاء التاسك");
-  });
+  empManageConfirm("END TASK · إنهاء المهمة", "هيتم إنهاء التاسك ده نيابةً عن الموظف. تأكيد؟",
+    "/api/admin/employees/" + empManageCurrentId + "/tasks/" + taskId + "/force-end", "تم إنهاء التاسك");
 }
 function empManageForceTaskPause(taskId) {
-  var id = empManageCurrentId;
-  openPinModal("TEMP PAUSE · وقوف مؤقت", "ادخل كود الأمان للتأكيد:", function(pin) {
-    executeEmpManageAction("/api/admin/employees/" + id + "/tasks/" + taskId + "/force-pause", pin, "تم وقف التاسك مؤقتًا");
-  });
+  empManageConfirm("TEMP PAUSE · وقوف مؤقت", "هيتم وقف التاسك مؤقتًا نيابةً عن الموظف. تأكيد؟",
+    "/api/admin/employees/" + empManageCurrentId + "/tasks/" + taskId + "/force-pause", "تم وقف التاسك مؤقتًا");
 }
 function empManageForceTaskLongPause(taskId) {
-  var id = empManageCurrentId;
-  openPinModal("LONG PAUSE · وقوف طويل", "هيتبعت طلب تمديد ميعاد تلقائي للتاسك ده. ادخل كود الأمان للتأكيد:", function(pin) {
-    executeEmpManageAction("/api/admin/employees/" + id + "/tasks/" + taskId + "/force-long-pause", pin, "تم وقف التاسك (وقوف طويل)");
-  });
+  empManageConfirm("LONG PAUSE · وقوف طويل", "هيتبعت طلب تمديد ميعاد تلقائي للتاسك ده ويتوقف وقوف طويل. تأكيد؟",
+    "/api/admin/employees/" + empManageCurrentId + "/tasks/" + taskId + "/force-long-pause", "تم وقف التاسك (وقوف طويل)");
 }
 async function executeEmpManageAction(path, pin, successMsg) {
   showLoading(true);
@@ -4892,6 +4953,86 @@ async function addPenalty() {
     document.getElementById("penaltyReason").value = "";
     updatePenaltyPreview();
     await refreshPenaltiesOnly();
+  } catch(e) { showToast("!", e.message); }
+  showLoading(false);
+}
+
+// ---------------- Weekend & Holiday Work decisions (شغل في الإجازات) ----------------
+// Any sign-in on a Friday/Saturday/official holiday (from Nov 2026) opens one
+// request here. The admin decides: normal day (x1) or double day (x2).
+
+var adminHolidayWork = [];
+
+async function refreshHolidayWorkOnly(quiet) {
+  var month = getMonthFilterValue("hwFilterMonth", "hwFilterMonthAll");
+  var empSel = document.getElementById("hwFilterEmployee");
+  var stSel = document.getElementById("hwFilterStatus");
+  var qs = "month=" + month;
+  if (empSel && empSel.value) qs += "&employee_id=" + empSel.value;
+  if (stSel && stSel.value) qs += "&status=" + stSel.value;
+  try {
+    var res = await apiRequest("/api/admin/holiday-work-requests?" + qs, "GET");
+    adminHolidayWork = res.holiday_work_requests || [];
+    renderAdminHolidayWork();
+  } catch(e) { if (!quiet) showToast("!", e.message); }
+}
+
+function populateHwFilterEmployee() {
+  var sel = document.getElementById("hwFilterEmployee");
+  if (!sel) return;
+  var cur = sel.value;
+  var html = "<option value=''>-- All Employees · كل الموظفين --</option>";
+  for (var i = 0; i < adminEmployees.length; i++) {
+    html += "<option value='" + adminEmployees[i].id + "'>#" + adminEmployees[i].emp_code + " - " + adminEmployees[i].name + "</option>";
+  }
+  sel.innerHTML = html;
+  if (cur) sel.value = cur;
+}
+
+function renderAdminHolidayWork() {
+  var el = document.getElementById("adminHolidayWorkList");
+  if (!el) return;
+  if (!adminHolidayWork.length) { el.innerHTML = "<div class='empty-log'>No weekend/holiday work in this period</div>"; return; }
+  var html = "";
+  for (var i = 0; i < adminHolidayWork.length; i++) {
+    var r = adminHolidayWork[i];
+    var dayAr = r.day_kind === "weekend" ? "إجازة أسبوعية (جمعة/سبت)" : ("إجازة رسمية" + (r.holiday_label ? " — " + r.holiday_label : ""));
+    var worked = r.worked_seconds || 0;
+    var worth = worked > 0
+      ? ("اشتغل " + ltrSpan(formatDuration(worked)) + " ← ×1 = " + ltrSpan(formatDuration(worked)) + " · ×2 = " + ltrSpan(formatDuration(worked * 2)))
+      : "لسه مفيش ساعات مسجلة (مفيش انصراف)";
+    var statusNote, actions;
+    if (r.status === "pending") {
+      statusNote = "<span style='color:var(--warn)'>منتظر قرارك — بيتحسب ×1 مؤقتًا</span>";
+      actions = "<button class='btn-end-task' onclick=\"decideHolidayWorkPrompt(" + r.id + ",'normal')\">NORMAL DAY · يوم عادي ×1</button> " +
+                "<button class='btn-end-task' onclick=\"decideHolidayWorkPrompt(" + r.id + ",'double')\">DOUBLE DAY · يوم بيومين ×2</button>";
+    } else if (r.decision === "double") {
+      statusNote = "<span style='color:var(--ok)'>اتحسب بيومين ×2 — " + (r.decided_by_name || "-") + "</span>";
+      actions = "<button class='btn-end-task' onclick=\"decideHolidayWorkPrompt(" + r.id + ",'normal')\">CHANGE TO NORMAL · غيّر ليوم عادي ×1</button>";
+    } else {
+      statusNote = "<span style='color:var(--text)'>اتحسب يوم عادي ×1 — " + (r.decided_by_name || "-") + "</span>";
+      actions = "<button class='btn-end-task' onclick=\"decideHolidayWorkPrompt(" + r.id + ",'double')\">CHANGE TO DOUBLE · غيّر لبيومين ×2</button>";
+    }
+    html += "<div class='log-entry'><div class='log-type' style='color:var(--warn)'>#" + r.emp_code + "</div>" +
+      "<div class='log-time' style='color:var(--warn)'>" + r.date + " — " + dayAr + "</div>" +
+      "<div class='log-note'>" + (r.employee_name || "") + "<br/>" + worth + "<br/>" + statusNote + "</div>" + actions + "</div>";
+  }
+  el.innerHTML = html;
+}
+
+function decideHolidayWorkPrompt(id, decision) {
+  var title = decision === "double" ? "DOUBLE DAY · يوم بيومين ×2" : "NORMAL DAY · يوم عادي ×1";
+  var msg = decision === "double"
+    ? "الساعات اللي اشتغلها في اليوم ده هتتحسب ×2 في حساب الشهر. ادخل كود الأمان:"
+    : "الساعات اللي اشتغلها في اليوم ده هتتحسب ×1 زي أي يوم. ادخل كود الأمان:";
+  openPinModal(title, msg, function(pin) { executeDecideHolidayWork(id, decision, pin); });
+}
+async function executeDecideHolidayWork(id, decision, pin) {
+  showLoading(true);
+  try {
+    await apiRequest("/api/admin/holiday-work-requests/" + id + "/decide", "POST", { decision: decision, pin: pin });
+    showToast("v", decision === "double" ? "اتحسب اليوم بيومين ×2" : "اتحسب اليوم عادي ×1");
+    await refreshHolidayWorkOnly();
   } catch(e) { showToast("!", e.message); }
   showLoading(false);
 }
@@ -6907,14 +7048,23 @@ function toggleExpandRow(rowId) {
 
 function dayLabelAr(d) {
   if (d.status === "weekend") return "إجازة أسبوعية";
-  if (d.status === "weekend_worked") return "جمعة/سبت — اشتغل";
+  if (d.status === "weekend_worked") return "جمعة/سبت — اشتغل" + holidayWorkMultTag(d);
   if (d.status === "leave") return "إجازة " + (d.leave_type === "casual" ? "عارضة" : "اعتيادية");
   if (d.status === "absent") return "غياب";
   if (d.status === "today_pending") return "النهارده (لسه)";
   if (d.status === "official_holiday_off") return "إجازة رسمية";
-  if (d.status === "official_holiday_worked") return "إجازة رسمية — اشتغل";
+  if (d.status === "official_holiday_worked") return "إجازة رسمية — اشتغل" + holidayWorkMultTag(d);
   if (d.status === "worked") return "يوم عمل";
   return d.status;
+}
+
+// Small suffix for a day worked on a weekly-off day / official holiday:
+// shows the multiplier that was actually applied, and flags a day that is
+// still waiting for the admin's decision (counted x1 until then).
+function holidayWorkMultTag(d) {
+  var m = d.multiplier || 2;
+  if (d.decision_status === "pending" || d.decision_status === "none") return " ×" + m + " (منتظر قرار الإدارة)";
+  return " ×" + m;
 }
 
 function renderAdminReport(res) {
@@ -6974,8 +7124,11 @@ function renderAdminReport(res) {
   html += "<div class='log-wrap' style='margin-top:14px'><div class='log-header' style='color:var(--ok);border-color:var(--ok)'><span>COUNTED TOWARD SALARY · محسوب فعلياً في المرتب</span></div>";
   html += logRow("Regular Work Days (up to 8h/day) <span class='fla'>أيام عمل عادية</span>", t.regular_work_hours + " h");
   html += logRow("Overtime — Counted <span class='fla' style='color:var(--ok)'>أوفرتايم محسوب</span>", "<span style='color:var(--ok)'>" + t.overtime_hours + " h</span>");
-  html += logRow("Weekend Worked <span class='fla'>جمعة/سبت اشتغل فيهم (" + t.weekend_actual_hours + "h × 2)</span>", "<span style='color:var(--ok)'>" + t.weekend_counted_hours + " h</span>");
-  html += logRow("Official Holiday Worked <span class='fla'>إجازة رسمية اشتغل فيها (" + t.holiday_actual_hours + "h × 2)</span>", "<span style='color:var(--ok)'>" + t.holiday_counted_hours + " h</span>");
+  html += logRow("Weekend Worked ×2 <span class='fla'>جمعة/سبت اشتغل فيهم بيومين (" + t.weekend_actual_hours + "h × 2)</span>", "<span style='color:var(--ok)'>" + t.weekend_counted_hours + " h</span>");
+  html += logRow("Official Holiday Worked ×2 <span class='fla'>إجازة رسمية اشتغل فيها بيومين (" + t.holiday_actual_hours + "h × 2)</span>", "<span style='color:var(--ok)'>" + t.holiday_counted_hours + " h</span>");
+  if (t.weekend_normal_hours > 0) html += logRow("Weekend Worked ×1 <span class='fla'>جمعة/سبت اشتغل فيهم يوم عادي (" + t.weekend_normal_hours + "h × 1)</span>", "<span style='color:var(--ok)'>" + t.weekend_normal_hours + " h</span>");
+  if (t.holiday_normal_hours > 0) html += logRow("Official Holiday Worked ×1 <span class='fla'>إجازة رسمية اشتغل فيها يوم عادي (" + t.holiday_normal_hours + "h × 1)</span>", "<span style='color:var(--ok)'>" + t.holiday_normal_hours + " h</span>");
+  if (t.holiday_work_pending_count > 0) html += "<div class='fl-hint' style='color:var(--warn);padding:6px 18px'>⚠️ " + t.holiday_work_pending_count + " يوم شغل في إجازة منتظر قرار الإدارة — متحسوب ×1 لحد ما يتقرر (من قسم Weekend &amp; Holiday Work في الطلبات)</div>";
   html += logRow("Approved Leave (auto 8h/day) <span class='fla'>إجازة معتمدة</span>", t.leave_credit_hours + " h");
   html += logRow("Financial Requests → Hours <span class='fla'>مستحقات مالية</span>", x.financial_total_egp + " EGP → <span style='color:var(--ok)'>" + x.financial_hours + " h</span>");
   html += logRow("Off-clock Hours <span class='fla'>ساعات خارج البصمة</span>", "<span style='color:var(--ok)'>" + x.offclock_hours + " h</span>");
@@ -7062,12 +7215,12 @@ function renderAdminReport(res) {
     var statusLabel = "", statusColor = "var(--muted)";
 
     if (d.status === "weekend") { statusLabel = "إجازة أسبوعية · Weekly Off"; statusColor = "var(--muted)"; }
-    else if (d.status === "weekend_worked") { statusLabel = "اشتغل في إجازة أسبوعية ×2 · Worked on Weekly Off"; statusColor = "var(--ok)"; }
+    else if (d.status === "weekend_worked") { statusLabel = "اشتغل في إجازة أسبوعية" + holidayWorkMultTag(d) + " · Worked on Weekly Off"; statusColor = (d.decision_status === "pending" || d.decision_status === "none") ? "var(--warn)" : "var(--ok)"; }
     else if (d.status === "leave") { statusLabel = "إجازة " + (d.leave_type === "casual" ? "عارضة" : "اعتيادية") + " · Leave"; statusColor = "var(--warn)"; }
     else if (d.status === "absent") { statusLabel = "غياب · Absent"; statusColor = "var(--danger)"; }
     else if (d.status === "today_pending") { statusLabel = "لسه النهارده · Today (in progress)"; statusColor = "var(--muted)"; }
     else if (d.status === "official_holiday_off") { statusLabel = "إجازة رسمية (" + (d.holiday_label||"") + ") · Holiday"; statusColor = "var(--warn)"; }
-    else if (d.status === "official_holiday_worked") { statusLabel = "اشتغل في إجازة رسمية ×2 (" + (d.holiday_label||"") + ") · Worked on Holiday"; statusColor = "var(--ok)"; }
+    else if (d.status === "official_holiday_worked") { statusLabel = "اشتغل في إجازة رسمية" + holidayWorkMultTag(d) + " (" + (d.holiday_label||"") + ") · Worked on Holiday"; statusColor = (d.decision_status === "pending" || d.decision_status === "none") ? "var(--warn)" : "var(--ok)"; }
     else if (d.status === "worked") { statusLabel = "يوم عمل · Worked Day"; statusColor = "var(--text)"; }
 
     var badges = [];
@@ -7874,7 +8027,7 @@ var SECTION_TO_PAGE = {
   "section-emp-status": "overview", "section-birthdays": "overview", "section-daily-tasks": "overview",
   "section-set-deadlines": "overview", "section-deadline-requests": "overview", "section-delivery-status": "overview",
   "section-salary": "employees", "section-manage-admins": "employees", "section-probation": "employees", "section-full-info": "employees", "section-deactivated-employees": "employees",
-  "section-requests": "requests", "section-holidays": "requests", "section-late-arrivals-title": "requests",
+  "section-requests": "requests", "section-holidays": "requests", "section-late-arrivals-title": "requests", "section-holiday-work": "requests",
   "section-penalties": "requests", "section-bonuses": "requests", "section-notices": "requests",
   "section-client-management": "clients", "section-projects": "clients", "section-project-cost": "financial-reports",
   "section-income-expense": "finance", "section-petty-cash": "finance",
@@ -8057,6 +8210,7 @@ var NOTIF_TYPE_ICON = {
   unpaired_sign_in: "⚠️", long_session: "⚠️",
   activity_sign_in: "🟢", activity_sign_out: "🔴", activity_break_start: "☕", activity_break_end: "☕",
   activity_task_start: "▶️", activity_task_end: "⏹️",
+  holiday_work_request: "📅", holiday_work_decided: "📅",
 };
 
 // Notification text comes from the backend as plain strings mixing Arabic
@@ -8112,7 +8266,14 @@ function navigateNotification(n) {
       setTimeout(fixAdminStickyOffset, 50);
     }
     var targetSection = null;
-    if (rt === "leave_request" || rt === "financial_request" || rt === "offclock_request" || rt === "permission_request" || rt === "task_deadline_request") {
+    if (rt === "task_deadline_request") {
+      // Deadline change / long-pause / resume-finished-task requests all live
+      // in their own "Deadline Change Requests" section (Overview page), not
+      // in the general Requests page.
+      targetSection = "section-deadline-requests";
+    } else if (rt === "holiday_work_request") {
+      targetSection = "section-holiday-work";
+    } else if (rt === "leave_request" || rt === "financial_request" || rt === "offclock_request" || rt === "permission_request") {
       targetSection = "section-requests";
     } else if (rt === "late_arrival") {
       targetSection = "section-late-arrivals-title";
