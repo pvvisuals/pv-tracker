@@ -1980,7 +1980,7 @@ async function monthlyReport(db, employeeId, monthStr) {
     monthPrefix = `${year}-${String(month).padStart(2, "0")}`;
   }
 
-  const [attRows, leaveRows, otRows, holidayRows, finRows, offRows, permRows, penaltyRows, projectRows, breakRows, bonusRows, lateRows, deadlineTaskRows, dayTaskRows, holidayWorkRows] = await Promise.all([
+  const [attRows, leaveRows, otRows, holidayRows, finRows, offRows, permRows, penaltyRows, projectRows, breakRows, bonusRows, lateRows, deadlineTaskRows, dayTaskRows, holidayWorkRows, otPolicyRows] = await Promise.all([
     db.execute({
       sql: "SELECT * FROM attendance WHERE employee_id = ? AND date BETWEEN ? AND ? ORDER BY created_at ASC",
       args: [employeeId, firstDay, addDaysToDateStr(lastDay, 1)],
@@ -2056,6 +2056,11 @@ async function monthlyReport(db, employeeId, monthStr) {
       sql: "SELECT * FROM holiday_work_requests WHERE employee_id = ? AND date BETWEEN ? AND ?",
       args: [employeeId, firstDay, lastDay],
     }).catch(() => ({ rows: [] })),
+    // Auto Overtime switch history (schema_v30). Missing table => switch is off.
+    db.execute({
+      sql: "SELECT enabled, effective_from FROM employee_overtime_policy WHERE employee_id = ? ORDER BY effective_from ASC, id ASC",
+      args: [employeeId],
+    }).catch(() => ({ rows: [] })),
   ]);
 
   const holidayWorkByDate = {};
@@ -2087,6 +2092,14 @@ async function monthlyReport(db, employeeId, monthStr) {
     }
   }
   const otDates = new Set(otRows.rows.map((r) => r.date));
+  // Auto Overtime: the latest switch change on or before the day decides.
+  const autoOvertimeOn = (dateStr) => {
+    let on = false;
+    for (const r of otPolicyRows.rows) {
+      if (String(r.effective_from) <= dateStr) on = Number(r.enabled) === 1; else break;
+    }
+    return on;
+  };
   const holidayByDate = {};
   for (const r of holidayRows.rows) holidayByDate[r.date] = r;
   const breakSecondsByDate = {};
@@ -2099,6 +2112,7 @@ async function monthlyReport(db, employeeId, monthStr) {
   let totalCountedSeconds = 0;
   let totalActualSeconds = 0;
   let totalOvertimeSeconds = 0;
+  let totalAutoOvertimeSeconds = 0;  // counted overtime that exists only because Auto Overtime is on
   let totalHolidayBonusSeconds = 0;  // actual hours worked on holidays that are counted x2 (legacy auto, or admin "double")
   let totalHolidayOffSeconds = 0;    // auto-granted 8h on unworked holidays
   let totalWeekendBonusSeconds = 0;  // actual hours worked on weekly-off days that are counted x2 (legacy auto, or admin "double")
@@ -2225,7 +2239,11 @@ async function monthlyReport(db, employeeId, monthStr) {
     }
 
     const actualSeconds = sessionsByDate[dateStr] || 0;
-    const overtimeApproved = otDates.has(dateStr);
+    const overtimeByProject = otDates.has(dateStr);
+    const overtimeByAuto = autoOvertimeOn(dateStr);
+    const overtimeApproved = overtimeByProject || overtimeByAuto;
+    // A day with both reasons is labelled "project" so nothing is counted twice.
+    const overtimeSource = overtimeByProject ? "project" : (overtimeByAuto ? "auto" : null);
     let countedSeconds, overtimeSeconds = 0, uncountedOvertimeSeconds = 0;
     if (overtimeApproved) {
       countedSeconds = actualSeconds;
@@ -2238,13 +2256,14 @@ async function monthlyReport(db, employeeId, monthStr) {
     totalActualSeconds += actualSeconds;
     totalCountedSeconds += countedSeconds;
     totalOvertimeSeconds += overtimeSeconds;
+    if (overtimeSource === "auto") totalAutoOvertimeSeconds += overtimeSeconds;
     totalUncountedOvertimeSeconds += uncountedOvertimeSeconds;
     totalRegularWorkSeconds += Math.min(countedSeconds, daySeconds);
 
     days.push({
       date: dateStr, status: "worked",
       actual_seconds: actualSeconds, counted_seconds: countedSeconds,
-      overtime_seconds: overtimeSeconds, overtime_approved: overtimeApproved,
+      overtime_seconds: overtimeSeconds, overtime_approved: overtimeApproved, overtime_source: overtimeSource,
       uncounted_overtime_seconds: uncountedOvertimeSeconds,
       sign_in_time: times.in_time || null, sign_out_time: times.out_time || null, break_seconds: breakSecs,
     });
@@ -2377,6 +2396,8 @@ async function monthlyReport(db, employeeId, monthStr) {
       leave_credit_hours: +(totalLeaveCreditSeconds / 3600).toFixed(2),
       overtime_seconds: totalOvertimeSeconds,
       overtime_hours: +(totalOvertimeSeconds / 3600).toFixed(2),
+      overtime_auto_hours: +(totalAutoOvertimeSeconds / 3600).toFixed(2),
+      overtime_project_hours: +((totalOvertimeSeconds - totalAutoOvertimeSeconds) / 3600).toFixed(2),
       uncounted_overtime_hours: +(totalUncountedOvertimeSeconds / 3600).toFixed(2),
       absent_days: absentDays,
       absent_hours_deducted: +(absentDays * dayHours).toFixed(2),
@@ -2869,6 +2890,21 @@ async function logAdminAction(db, employeeId, actionType, detail, adminId) {
     sql: "INSERT INTO admin_action_log (employee_id, action_type, detail, performed_by) VALUES (?,?,?,?)",
     args: [employeeId, actionType, detail, adminId],
   });
+}
+
+// Current Auto Overtime switch for an employee (latest change wins). Falls back
+// to "off" if schema_v30 hasn't been applied yet.
+async function getAutoOvertimeState(db, empId) {
+  try {
+    const r = await db.execute({
+      sql: "SELECT enabled, effective_from FROM employee_overtime_policy WHERE employee_id = ? ORDER BY effective_from DESC, id DESC LIMIT 1",
+      args: [empId],
+    });
+    const row = r.rows[0];
+    return { enabled: row ? Number(row.enabled) === 1 : false, effective_from: row ? row.effective_from : null };
+  } catch (e) {
+    return { enabled: false, effective_from: null };
+  }
 }
 
 // Opens a pending holiday-work request for every worked weekly-off /
@@ -4139,6 +4175,34 @@ async function handleAdmin(db, admin, path, method, body, url, env) {
   }
 
   // ---------- full employee info (no PIN — password/answer are hashed and never included) ----------
+  // ---------- Auto Overtime switch (PIN required) ----------
+  // ON  -> effective from the 1st of the current month, so the whole current
+  //        month is covered; earlier (settled) months are untouched.
+  // OFF -> effective from today, so days already worked this month keep it.
+  const autoOtMatch = path.match(/^\/api\/admin\/employees\/(\d+)\/auto-overtime$/);
+  if (autoOtMatch && method === "POST") {
+    if (!pinOk(body)) return err("كود الأمان غلط", 403);
+    const empId = Number(autoOtMatch[1]);
+    const target = (await db.execute({ sql: "SELECT id, name FROM employees WHERE id = ?", args: [empId] })).rows[0];
+    if (!target) return err("Employee not found", 404);
+    const enable = body.enabled === true || body.enabled === 1 || body.enabled === "1";
+    const today = cairoDateStr();
+    const effectiveFrom = enable ? today.slice(0, 8) + "01" : today;
+    try {
+      // Drop any later/same-day changes so the newest choice always wins.
+      await db.execute({ sql: "DELETE FROM employee_overtime_policy WHERE employee_id = ? AND effective_from >= ?", args: [empId, effectiveFrom] });
+      await db.execute({
+        sql: "INSERT INTO employee_overtime_policy (employee_id, enabled, effective_from, set_by) VALUES (?,?,?,?)",
+        args: [empId, enable ? 1 : 0, effectiveFrom, admin.id],
+      });
+    } catch (e) {
+      return err("لازم تشغّل schema_v30 الأول على قاعدة البيانات", 500);
+    }
+    await logAdminAction(db, empId, enable ? "auto_overtime_on" : "auto_overtime_off",
+      (enable ? "فعّل" : "ألغى") + " الإدمن الأوفرتايم التلقائي لـ " + target.name + " (من " + effectiveFrom + ")", admin.id);
+    return json({ ok: true, auto_overtime: await getAutoOvertimeState(db, empId) });
+  }
+
   const fullInfoMatch = path.match(/^\/api\/admin\/employees\/(\d+)\/full$/);
   if (fullInfoMatch && method === "GET") {
     const empId = Number(fullInfoMatch[1]);
@@ -4172,8 +4236,10 @@ async function handleAdmin(db, admin, path, method, body, url, env) {
     const activePenalties = penRes.rows.filter((p) => !p.deleted_at);
     const activeNotices = notRes.rows.filter((n) => !n.deleted_at);
     const activeBonuses = bonRes.rows.filter((b) => !b.deleted_at);
+    const autoOt = await getAutoOvertimeState(db, empId);
 
     return json({
+      auto_overtime: autoOt,
       employee: { ...adminEmployeeView(emp, (await getCurrentSalaryMap(db, [empId]))[empId]), created_at: emp.created_at, secret_q: emp.secret_q },
       penalties: penRes.rows,
       penalties_active_count: activePenalties.length,
