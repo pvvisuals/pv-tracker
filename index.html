@@ -1056,6 +1056,16 @@ textarea{resize:vertical;min-height:76px;}
 <div class="fl">Employee</div>
 <select id="infoEmployee" onchange="showEmployeeFullInfo()"></select>
 </div>
+<div class="fg" style="margin:0">
+<div class="fl">Auto Overtime · أوفرتايم تلقائي</div>
+<div class="toggle-row" style="margin:0;min-height:44px;align-items:center">
+<label class="toggle-switch">
+<input type="checkbox" id="infoAutoOvertime" onchange="onAutoOvertimeToggle(this)"/>
+<span class="toggle-slider"></span>
+</label>
+<span class="toggle-label" id="infoAutoOvertimeHint">أي ساعات زيادة كل يوم بتتحسب أوفرتايم <span class="fla">(هيطلب كود الأمان)</span></span>
+</div>
+</div>
 </div>
 <div id="employeeFullInfoDisplay" style="margin-top:14px"></div>
 <button class="btn-add" id="editEmployeeInfoBtn" style="margin-top:10px;display:none" onclick="openEditEmployeeInfoModal()">✎ EDIT INFO · تعديل البيانات الأساسية</button>
@@ -5463,6 +5473,7 @@ async function showEmployeeFullInfo() {
     var res = await apiRequest("/api/admin/employees/" + id + "/full", "GET");
     var e = res.employee;
     currentFullInfoEmployee = e;
+    renderAutoOvertimeState(res.auto_overtime);
     document.getElementById("editEmployeeInfoBtn").style.display = "inline-block";
     var html =
       "<div class='profile-row'><span class='profile-key'>Emp Code</span><span class='profile-val'>#" + e.emp_code + "</span></div>" +
@@ -5514,6 +5525,43 @@ async function showEmployeeFullInfo() {
 
     document.getElementById("employeeFullInfoDisplay").innerHTML = html;
   } catch(e) { showToast("!", e.message); }
+  showLoading(false);
+}
+
+function renderAutoOvertimeState(st) {
+  var cb = document.getElementById("infoAutoOvertime");
+  var hint = document.getElementById("infoAutoOvertimeHint");
+  if (!cb) return;
+  var on = !!(st && st.enabled);
+  cb.checked = on;
+  cb.disabled = false;
+  if (hint) {
+    hint.innerHTML = on
+      ? "<span style='color:var(--ok)'>شغال ✓</span> — أي ساعات زيادة كل يوم بتتحسب أوفرتايم لحد ما تشيل التشيك <span class='fla'>(من " + (st.effective_from || "-") + ")</span>"
+      : "أي ساعات زيادة كل يوم بتتحسب أوفرتايم <span class='fla'>(هيطلب كود الأمان)</span>";
+  }
+}
+function onAutoOvertimeToggle(cb) {
+  var empId = document.getElementById("infoEmployee").value;
+  if (!empId) { cb.checked = !cb.checked; return; }
+  var newVal = cb.checked;
+  cb.checked = !newVal; // revert visually until the PIN is confirmed
+  var name = currentFullInfoEmployee ? currentFullInfoEmployee.name : "";
+  openPinModal(
+    newVal ? "ENABLE AUTO OVERTIME · تفعيل الأوفرتايم التلقائي" : "DISABLE AUTO OVERTIME · إلغاء الأوفرتايم التلقائي",
+    (newVal
+      ? "هيتحسب أي وقت زيادة عن ساعات اليوم لـ " + name + " كأوفرتايم كل يوم، بدون ما يفتح تاسك أوفرتايم، لحد ما تلغيه. ادخل كود الأمان:"
+      : "الأوفرتايم هيرجع لـ " + name + " بس على تاسكات المشاريع المفعّل فيها أوفرتايم. ادخل كود الأمان:"),
+    function(pin) { executeAutoOvertimeToggle(empId, newVal, pin, cb); }
+  );
+}
+async function executeAutoOvertimeToggle(empId, newVal, pin, cb) {
+  showLoading(true);
+  try {
+    var res = await apiRequest("/api/admin/employees/" + empId + "/auto-overtime", "POST", { enabled: newVal, pin: pin });
+    renderAutoOvertimeState(res.auto_overtime);
+    showToast("v", newVal ? "تم تفعيل الأوفرتايم التلقائي" : "تم إلغاء الأوفرتايم التلقائي");
+  } catch(e) { cb.checked = !newVal; showToast("!", e.message); }
   showLoading(false);
 }
 
@@ -7124,6 +7172,7 @@ function renderAdminReport(res) {
   html += "<div class='log-wrap' style='margin-top:14px'><div class='log-header' style='color:var(--ok);border-color:var(--ok)'><span>COUNTED TOWARD SALARY · محسوب فعلياً في المرتب</span></div>";
   html += logRow("Regular Work Days (up to 8h/day) <span class='fla'>أيام عمل عادية</span>", t.regular_work_hours + " h");
   html += logRow("Overtime — Counted <span class='fla' style='color:var(--ok)'>أوفرتايم محسوب</span>", "<span style='color:var(--ok)'>" + t.overtime_hours + " h</span>");
+  if (t.overtime_auto_hours > 0) html += logRow("↳ منها أوفرتايم تلقائي <span class='fla'>Auto Overtime</span>", "<span style='color:var(--ok)'>" + t.overtime_auto_hours + " h</span>");
   html += logRow("Weekend Worked ×2 <span class='fla'>جمعة/سبت اشتغل فيهم بيومين (" + t.weekend_actual_hours + "h × 2)</span>", "<span style='color:var(--ok)'>" + t.weekend_counted_hours + " h</span>");
   html += logRow("Official Holiday Worked ×2 <span class='fla'>إجازة رسمية اشتغل فيها بيومين (" + t.holiday_actual_hours + "h × 2)</span>", "<span style='color:var(--ok)'>" + t.holiday_counted_hours + " h</span>");
   if (t.weekend_normal_hours > 0) html += logRow("Weekend Worked ×1 <span class='fla'>جمعة/سبت اشتغل فيهم يوم عادي (" + t.weekend_normal_hours + "h × 1)</span>", "<span style='color:var(--ok)'>" + t.weekend_normal_hours + " h</span>");
@@ -7232,7 +7281,7 @@ function renderAdminReport(res) {
 
     if (d.status === "worked") {
       if (d.overtime_approved && d.overtime_seconds > 0) {
-        badges.push("<span class='proj-badge' style='color:var(--ok);border-color:var(--ok)'>Overtime ✓ محسوب: " + formatDuration(d.overtime_seconds) + "</span>");
+        badges.push("<span class='proj-badge' style='color:var(--ok);border-color:var(--ok)'>Overtime ✓ " + (d.overtime_source === "auto" ? "تلقائي" : "محسوب") + ": " + formatDuration(d.overtime_seconds) + "</span>");
       } else if (d.uncounted_overtime_seconds > 0) {
         badges.push("<span class='proj-badge' style='color:var(--warn);border-color:var(--warn)'>Overtime ✗ مش محسوب: " + formatDuration(d.uncounted_overtime_seconds) + "</span>");
       }
